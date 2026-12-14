@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/duckdb-forensics/recovery-experiment.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "tool_version",
+    "wal_pairing",
+    "findings",
+    "database_sha256",
+    "wal_sha256",
+    "evidence_unchanged",
+    "trials"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1"
+    },
+    "tool_version": {
+      "type": "string"
+    },
+    "wal_pairing": {
+      "enum": [
+        "matched",
+        "mismatched",
+        "checkpoint_inconsistent",
+        "unknown",
+        null
+      ]
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "report-common.schema.json#/$defs/finding"
+      }
+    },
+    "database_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "wal_sha256": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "evidence_unchanged": {
+      "type": "boolean"
+    },
+    "trials": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "scenario",
+          "target_offset",
+          "opened",
+          "tables_scanned",
+          "rows_scanned",
+          "oracle"
+        ],
+        "properties": {
+          "scenario": {
+            "enum": [
+              "original_pair",
+              "database_only",
+              "truncated_wal"
+            ]
+          },
+          "target_offset": {
+            "$ref": "report-common.schema.json#/$defs/optionalOffset"
+          },
+          "opened": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "tables_scanned": {
+            "$ref": "report-common.schema.json#/$defs/optionalOffset"
+          },
+          "rows_scanned": {
+            "$ref": "report-common.schema.json#/$defs/optionalOffset"
+          },
+          "oracle": {
+            "$ref": "report-common.schema.json#/$defs/oracle"
+          }
+        }
+      }
+    }
+  }
+}

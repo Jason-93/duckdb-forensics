@@ -4,9 +4,25 @@
 
 `duckdb-forensics` 用于离线检查 DuckDB 数据库和 WAL 文件，适合分析崩溃或写入中断后的现场。它只读取原始文件，不通过 DuckDB 打开它们，也不执行 WAL 重放、自动修复或数据恢复。
 
-目前可检查 DuckDB v2.0.0 的文件头、Block 布局与校验和、Meta Block 链，以及未加密 WAL v2 的帧结构。报告提供文本和 JSON 两种格式，诊断可追溯到具体文件偏移，并区分直接观察、推断和无法确认的部分。
+目前可检查 DuckDB v2.0.0 的文件头、Block 布局与校验和、Meta Block 链，以及未加密 WAL v2 的帧结构。报告提供文本和 JSON 格式，统一诊断还支持离线 HTML，诊断可追溯到具体文件偏移，并区分直接观察、推断和无法确认的部分。
 
 解析器使用 Rust 编写，不依赖 `duckdb-rs`、DuckDB C++ 或 `unsafe` 代码。
+
+## 0.2 诊断与恢复实验
+
+```sh
+duckdb-forensics wal evidence.duckdb.wal --timeline --show-names
+duckdb-forensics wal evidence.duckdb.wal --timeline --resync --format json
+duckdb-forensics diagnose evidence.duckdb --format html --output report.html
+duckdb-forensics diagnose evidence.duckdb --map-blocks /path/to/duckdb
+duckdb-forensics recover-test ./evidence --duckdb /path/to/duckdb --workspace ./trials
+```
+
+- `--timeline` 按精确 Flush 边界对保留的记录分组，区间左闭右开。操作统计覆盖主扫描中逐帧通过检查的记录，包括断点后的记录。断点后的 Flush 仍不可信。行列数来自数据块声明，可能含内部列，不能据此认定提交行数。显式添加 `--show-names` 才显示可信前缀中的 schema 与表名。
+- 实验性 `--resync` 在首次中断后搜索最多 8 MiB，校验工作量上限为 32 MiB，最多保留 256 个候选帧。结果不改变主扫描统计、可信 Flush 或恢复建议。
+- [统一诊断](schemas/diagnostic.schema.json) 检查完整物理块及同名 WAL。HTML 可离线查看，输出只创建新文件，拒绝 .wal 和 .duckdb 后缀。可选 `--map-blocks` 通过官方引擎查询仅含主库的副本，会显示对象名称。映射仅覆盖检查点中的段，共享块异常表示相关列可能受影响。限制为主库 16 GiB、256 张表、256 个段及每个输出流 64 KiB。请检查 mapping 状态。
+- [恢复实验](schemas/recovery-experiment.schema.json) 要求证据目录顶层仅有一个主库，工作目录位于证据目录外。提供可信的 v2.0.0 CLI 后，分别测试主库带 WAL、仅主库、按合格候选位置截断临时 WAL 的独立副本。跳过存在标识或迭代冲突的组合。标识未知时允许测试完整组合，请核对 `wal_pairing`。扫描通过列哈希读取基表并统计行数，空值表示无法确认。行数更多不代表更正确。结束时重新核验原件并清理临时副本。JSON 进程日志可能包含敏感元数据。
+- 每种方案的副本预算默认 16 GiB，可用 `--max-copy-bytes` 调整。单次进程超时 30 秒。扫描最多 256 张基表，设置 DuckDB 内存 512 MB、临时文件 256 MB 和两个线程。这些设置不提供原生进程沙箱。
 
 ## 支持范围与验证状态
 
@@ -23,7 +39,7 @@ CI 配置会在 Linux、macOS 和 Windows 上构建并运行测试。某个平�
 
 ### 明确不支持的功能
 
-本工具不解析 DuckDB v1.x 主文件、WAL v1/v3、加密内容、Catalog、free-list/meta-block 业务内容、Row Group 或列压缩，也不输出表数据、执行行级恢复、重放 WAL、触发 checkpoint、截断文件或生成替代数据库。DuckLake、Parquet 和 MotherDuck 同样不在支持范围内。
+离线 Rust 解析器不解析 DuckDB v1.x 主文件、WAL v1/v3、加密内容、Catalog、free-list/meta-block 业务内容、Row Group 或列压缩，也不输出表数据、执行行级恢复、重放 WAL、触发 checkpoint、截断文件或生成替代数据库。DuckLake、Parquet 和 MotherDuck 同样不在支持范围内。
 
 **检查通过只表示已覆盖的项目未发现问题，不代表数据库一定健康，也不代表 DuckDB 一定能打开它。** 格式依据和未覆盖范围见 [FORMAT_NOTES.md](FORMAT_NOTES.md)。
 
@@ -61,7 +77,7 @@ JSON 字段约束见 [`schemas/inspection-report.schema.json`](schemas/inspectio
 ### 检查 WAL，不重放 Entry
 
 ```sh
-duckdb-forensics wal <WAL_PATH> [--format text|json] [--output PATH]
+duckdb-forensics wal <WAL_PATH> [--timeline [--show-names]] [--resync] [--format text|json] [--output PATH]
 ```
 
 ```sh
@@ -97,7 +113,7 @@ WAL 版本头的 `db_identifier_hex` 用于与主文件标识比对，Checkpoint
 
 只有主库默认检查通过、标识与迭代号均匹配、证据未变化，且连续验证的 `last_good_flush` 后面仅有一个截断或校验失败的末帧时，才考虑 `candidate_wal_truncation`。完整但尚未 Flush 的记录不会触发建议。启用 Oracle 时，副本打开成功或结果无法判定也会阻止建议。手动截断可能丢失 `[target_offset, wal_file_size)` 内的全部数据，必须仅在副本上操作并重新验证。
 
-工具本身不会执行截断、删除、改名或覆盖。JSON 字段约束见 [`schemas/recovery-plan.schema.json`](schemas/recovery-plan.schema.json)。
+`recover-plan` 不会执行截断、删除、改名或覆盖。JSON 字段约束见 [`schemas/recovery-plan.schema.json`](schemas/recovery-plan.schema.json)。
 
 ## 官方 DuckDB 对照检查（实验性）
 
@@ -116,7 +132,7 @@ WAL 版本头的 `db_identifier_hex` 用于与主文件标识比对，Checkpoint
 
 ## 报告格式与诊断分类
 
-四类报告都使用 schema version `1`。当前版本始终输出新增字段；读取旧报告时，这些新增字段可以缺省，`status` 等核心字段仍然必填。
+六类报告都使用 schema version `1`，各自的必填字段见 schemas 目录。
 
 - `input`：输入路径及其编码、文件大小、SHA-256。无法取得哈希时使用 `null`。
 - `observations`：直接观察到的值，包含 `name`、`structure_path` 和可选的 `file_offset`。
@@ -155,7 +171,7 @@ WAL 版本头的 `db_identifier_hex` 用于与主文件标识比对，Checkpoint
 ## 只读与输出安全
 
 - 所有输入都以只读方式打开；设备、FIFO、目录等非普通输入会被拒绝。
-- 未指定 `--duckdb` 时，不调用 DuckDB，不创建 WAL，不触发 checkpoint，也不修改输入。
+- 未指定 `--duckdb` 或 `--map-blocks` 时，不调用 DuckDB，不创建 WAL，不触发 checkpoint，也不修改输入。
 - `inspect` 和 `wal` 只能通过 `--output` 写报告；`verify` 和 `recover-plan` 只写 stdout。
 - 输出路径指向输入本身、其符号链接或硬链接时会被拒绝。实现同时检查已打开文件的身份，覆盖 Unix 和 Windows；截断输出前还会再检查一次。
 - Oracle 的写入限制在临时副本目录。`recover-plan` 最后会重新核对原文件集合和哈希。

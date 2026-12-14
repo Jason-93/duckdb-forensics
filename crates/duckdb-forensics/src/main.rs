@@ -12,7 +12,7 @@ use duckdb_forensics::output::{OutputError, write_report};
 use duckdb_forensics::recover::RecoveryLimits;
 use duckdb_forensics::recover::{RecoverError, recover_plan_with_options};
 use duckdb_forensics::verify::{VerifyError, verify_path_with_oracle};
-use duckdb_forensics::wal::{WalInspectError, inspect_wal_path};
+use duckdb_forensics::wal::{WalInspectError, WalOptions, inspect_wal_with_options};
 use duckdb_report::recovery::render_recovery_plan_text;
 use duckdb_report::render_text;
 use duckdb_report::verify::render_verify_text;
@@ -38,6 +38,22 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    #[command(
+        about = "Scan all blocks and the exact companion WAL, with optional checkpoint mapping"
+    )]
+    Diagnose {
+        db_path: PathBuf,
+        #[arg(long,value_enum,default_value_t=DiagnosticFormat::Text)]
+        format: DiagnosticFormat,
+        #[arg(long, help = "Create a new report file (never overwrite)")]
+        output: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "DUCKDB",
+            help = "Use a trusted DuckDB v2 CLI on a main-file copy and disclose schema, table and column names"
+        )]
+        map_blocks: Option<PathBuf>,
+    },
     #[command(about = "Inspect DuckDB v2.0.0 main-file headers and basic block geometry")]
     Inspect {
         #[arg(value_name = "DB_PATH")]
@@ -77,15 +93,50 @@ enum Command {
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
+    #[command(about = "Compare read-only opens and table scans on disposable copies")]
+    RecoverTest {
+        evidence_dir: PathBuf,
+        #[arg(long)]
+        duckdb: PathBuf,
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long,default_value_t=16*1024*1024*1024u64)]
+        max_copy_bytes: u64,
+        #[arg(long,value_enum,default_value_t=OutputFormat::Text)]
+        format: OutputFormat,
+    },
     #[command(about = "Inspect unencrypted DuckDB WAL v2 frames without replay")]
     Wal {
         #[arg(value_name = "WAL_PATH")]
         wal_path: PathBuf,
+        #[arg(
+            long,
+            help = "Group retained entries by Flush and show declared chunk dimensions"
+        )]
+        timeline: bool,
+        #[arg(
+            long,
+            requires = "timeline",
+            help = "Include schema and table names from verified USE_TABLE frames"
+        )]
+        show_names: bool,
+        #[arg(
+            long,
+            help = "Search for untrusted frame candidates after a discontinuity"
+        )]
+        resync: bool,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
         #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum DiagnosticFormat {
+    Text,
+    Json,
+    Html,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -149,6 +200,42 @@ fn run(cli: Cli) -> Result<ExitCode, AppError> {
         }
     };
     match cli.command {
+        Command::Diagnose {
+            db_path,
+            format,
+            output,
+            map_blocks,
+        } => {
+            let report = duckdb_forensics::diagnose::diagnose(&db_path, map_blocks.as_deref())
+                .map_err(AppError::Recover)?;
+            let rendered = match format {
+                DiagnosticFormat::Text => report.text(),
+                DiagnosticFormat::Json => {
+                    serde_json::to_string_pretty(&report).map_err(AppError::Serialize)? + "\n"
+                }
+                DiagnosticFormat::Html => report.html(),
+            };
+            if let Some(path) = output {
+                if path.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("wal") || ext.eq_ignore_ascii_case("duckdb")
+                }) {
+                    return Err(AppError::Output(OutputError::InvalidPath(path)));
+                }
+                let mut file = std::fs::File::create_new(&path).map_err(|source| {
+                    AppError::Output(OutputError::Open {
+                        path: path.clone(),
+                        source,
+                    })
+                })?;
+                file.write_all(rendered.as_bytes())
+                    .map_err(|source| AppError::Output(OutputError::Write { path, source }))?;
+            } else {
+                io::stdout()
+                    .write_all(rendered.as_bytes())
+                    .map_err(AppError::Stdout)?;
+            }
+            Ok(exit_code(&report.findings))
+        }
         Command::Inspect {
             db_path,
             format,
@@ -221,12 +308,49 @@ fn run(cli: Cli) -> Result<ExitCode, AppError> {
                 .map_err(AppError::Stdout)?;
             Ok(exit_code(&report.findings))
         }
+        Command::RecoverTest {
+            evidence_dir,
+            duckdb,
+            workspace,
+            max_copy_bytes,
+            format,
+        } => {
+            let report = duckdb_forensics::recover::recover_test(
+                &evidence_dir,
+                &duckdb,
+                &workspace,
+                max_copy_bytes,
+            )
+            .map_err(AppError::Recover)?;
+            let rendered = match format {
+                OutputFormat::Json => {
+                    serde_json::to_string_pretty(&report).map_err(AppError::Serialize)? + "\n"
+                }
+                OutputFormat::Text => duckdb_report::recovery::render_experiment(&report),
+            };
+            io::stdout()
+                .write_all(rendered.as_bytes())
+                .map_err(AppError::Stdout)?;
+            Ok(exit_code(&report.findings))
+        }
         Command::Wal {
             wal_path,
+            timeline,
+            show_names,
+            resync,
             format,
             output,
         } => {
-            let report = inspect_wal_path(&wal_path).map_err(AppError::WalInspect)?;
+            let report = inspect_wal_with_options(
+                &wal_path,
+                Default::default(),
+                WalOptions {
+                    timeline,
+                    show_names,
+                    resync,
+                },
+            )
+            .map_err(AppError::WalInspect)?;
             let rendered = match format {
                 OutputFormat::Text => render_wal_text(&report),
                 OutputFormat::Json => {

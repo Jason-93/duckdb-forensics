@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/duckdb-forensics/diagnostic.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "tool_version",
+    "wal_pairing",
+    "findings",
+    "database",
+    "wal",
+    "unknowns",
+    "mapping",
+    "segments"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1"
+    },
+    "tool_version": {
+      "type": "string"
+    },
+    "wal_pairing": {
+      "enum": [
+        "matched",
+        "mismatched",
+        "checkpoint_inconsistent",
+        "unknown",
+        null
+      ]
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "report-common.schema.json#/$defs/finding"
+      }
+    },
+    "database": {
+      "$ref": "verify-report.schema.json"
+    },
+    "wal": {
+      "anyOf": [
+        {
+          "$ref": "wal-report.schema.json"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "unknowns": {
+      "type": "array",
+      "items": {
+        "$ref": "report-common.schema.json#/$defs/unknown"
+      }
+    },
+    "mapping": {
+      "enum": [
+        "not_requested",
+        "copy_limit",
+        "checkpoint_only",
+        "unavailable",
+        "output_limit",
+        "segment_limit"
+      ]
+    },
+    "segments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema_name",
+          "table_name",
+          "column_name",
+          "row_group_id",
+          "block_id",
+          "start",
+          "count",
+          "compression",
+          "additional_block_ids",
+          "issue_observed"
+        ],
+        "properties": {
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "column_name": {
+            "type": "string"
+          },
+          "row_group_id": {
+            "$ref": "report-common.schema.json#/$defs/offset"
+          },
+          "block_id": {
+            "$ref": "report-common.schema.json#/$defs/offset"
+          },
+          "start": {
+            "$ref": "report-common.schema.json#/$defs/offset"
+          },
+          "count": {
+            "$ref": "report-common.schema.json#/$defs/offset"
+          },
+          "compression": {
+            "type": "string"
+          },
+          "additional_block_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "report-common.schema.json#/$defs/offset"
+            }
+          },
+          "issue_observed": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

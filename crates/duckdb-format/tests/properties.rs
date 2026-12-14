@@ -29,6 +29,8 @@ proptest! {
 
     #[test]
     fn wal_parsers_do_not_panic_on_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        let _ = duckdb_format::wal::parse_use_table(&bytes);
+        let _ = duckdb_format::wal::chunk_dimensions(&bytes);
         let version = catch_unwind(AssertUnwindSafe(|| parse_wal_version_header(&bytes)));
         let entry = catch_unwind(AssertUnwindSafe(|| parse_wal_entry_type(&bytes)));
         let checkpoint = catch_unwind(AssertUnwindSafe(|| parse_wal_checkpoint_marker(&bytes)));

@@ -252,6 +252,20 @@ fn explicitly_provided_real_duckdb_v2_is_supported() {
     assert_eq!(oracle.version.as_deref(), Some("v2.0.0"));
     assert_eq!(oracle.runs.len(), 2);
     assert_eq!(oracle.comparison, OracleComparison::Agreement);
+    let mut bytes = NORMAL_DB.to_vec();
+    bytes[12288 + 262144 + 90] ^= 1;
+    fs::write(&database, &bytes).unwrap();
+    let report =
+        duckdb_forensics::diagnose::diagnose(&database, Some(Path::new(&executable))).unwrap();
+    assert_eq!(report.mapping, "checkpoint_only");
+    assert_eq!(report.segments.len(), 2);
+    assert!(
+        report
+            .segments
+            .iter()
+            .all(|s| s.table_name == "fixture" && s.block_id == 1 && s.issue_observed)
+    );
+    assert_eq!(fs::read(database).unwrap(), bytes);
 }
 
 #[test]
@@ -264,7 +278,7 @@ fn real_crash_wal_matches_checkpoint_and_preserves_transaction_boundaries() {
     let executable =
         fs::canonicalize(std::env::var_os("DUCKDB_V2_0_0").expect("set DUCKDB_V2_0_0")).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let mut child = Command::new(executable)
+    let mut child = Command::new(&executable)
         .current_dir(dir.path())
         .env("HOME", dir.path())
         .args([
@@ -307,9 +321,39 @@ fn real_crash_wal_matches_checkpoint_and_preserves_transaction_boundaries() {
     }
     let path = dir.path().join("test.duckdb.wal");
     let second = wal.confirmed_flushes[1].end_offset;
+    let workspace = tempfile::tempdir().unwrap();
+    let experiment = || {
+        duckdb_forensics::recover::recover_test(
+            dir.path(),
+            &executable,
+            workspace.path(),
+            1024 * 1024,
+        )
+        .unwrap()
+    };
+    let initial = experiment();
+    assert!(initial.evidence_unchanged);
+    assert_eq!(initial.trials.len(), 2);
+    assert_eq!(initial.trials[0].rows_scanned, Some(1));
+    assert_eq!(initial.trials[1].rows_scanned, Some(0));
+    assert!(
+        initial
+            .trials
+            .iter()
+            .all(|trial| trial.tables_scanned == Some(1))
+    );
+
     let bytes = fs::read(&path).unwrap();
     fs::write(&path, &bytes[..second as usize + 8]).unwrap();
     let damaged = duckdb_forensics::recover_plan_path(dir.path()).unwrap();
     assert_eq!(damaged.candidate_actions.len(), 1);
     assert_eq!(damaged.candidate_actions[0].target_offset, second);
+    let before = sha256(&path);
+    let tested = experiment();
+    assert!(tested.evidence_unchanged);
+    assert_eq!(tested.trials.len(), 3);
+    assert_eq!(tested.trials[2].target_offset, Some(second));
+    assert_eq!(tested.trials[2].rows_scanned, Some(2));
+    assert_eq!(before, sha256(&path));
+    assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), 0);
 }

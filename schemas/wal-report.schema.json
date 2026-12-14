@@ -7,6 +7,9 @@
   "additionalProperties": false,
   "required": ["schema_version", "tool_version", "status", "input", "version", "encrypted", "version_header", "entries", "summary", "first_unparsed_offset", "first_checksum_mismatch_offset", "scan_stop_offset", "tail", "confirmed_flushes", "last_good_flush", "unterminated_data_after_last_flush", "checkpoint_marker", "coverage", "findings", "inferences", "unknowns"],
   "properties": {
+    "operation_counts": {"type": "object", "additionalProperties": {"$ref": "report-common.schema.json#/$defs/offset"}},
+    "timeline": {"type": "array", "items": {"$ref": "#/$defs/group"}},
+    "resync": {"$ref": "#/$defs/resync"},
     "schema_version": { "const": "1" },
     "tool_version": { "type": "string" },
     "status": { "enum": ["complete", "incomplete", "empty", "unsupported", "invalid", "resource_limit_reached"] },
@@ -34,6 +37,87 @@
     "report_limits": { "type": "array", "items": { "enum": ["entries", "confirmed_flushes", "findings", "unknowns"] }, "uniqueItems": true }
   },
   "$defs": {
+    "group": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start_offset",
+        "end_offset",
+        "first_entry",
+        "last_entry",
+        "status"
+      ],
+      "properties": {
+        "start_offset": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "end_offset": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "first_entry": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "last_entry": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "status": {
+          "enum": [
+            "flushed",
+            "unflushed",
+            "damaged",
+            "partial",
+            "unverified"
+          ]
+        }
+      }
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "offset",
+        "end_offset",
+        "entry_type"
+      ],
+      "properties": {
+        "offset": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "end_offset": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "entry_type": {
+          "type": "string"
+        }
+      }
+    },
+    "resync": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start_offset",
+        "window_end",
+        "limited",
+        "candidates"
+      ],
+      "properties": {
+        "start_offset": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "window_end": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "limited": {
+          "type": "boolean"
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/candidate"
+          }
+        }
+      }
+    },
     "versionHeader": {
       "type": "object",
       "additionalProperties": false,
@@ -50,6 +134,8 @@
       "additionalProperties": false,
       "required": ["index", "offset", "payload_offset", "declared_length", "actual_length", "actual_frame_length", "declared_frame_end", "actual_frame_end", "stored_checksum", "computed_checksum", "checksum_status", "entry_type", "raw_entry_type", "entry_type_reason", "payload_status", "parse_status"],
       "properties": {
+        "table_name": {"type": "object", "additionalProperties": false, "required": ["schema", "table"], "properties": {"schema": {"type": "string"}, "table": {"type": "string"}}},
+        "chunk": {"type": "object", "additionalProperties": false, "required": ["declared_rows", "declared_columns"], "properties": {"declared_rows": {"$ref": "report-common.schema.json#/$defs/offset"}, "declared_columns": {"$ref": "report-common.schema.json#/$defs/offset"}}},
         "index": { "$ref": "report-common.schema.json#/$defs/offset" },
         "offset": { "$ref": "report-common.schema.json#/$defs/offset" },
         "payload_offset": { "$ref": "report-common.schema.json#/$defs/optionalOffset" },
@@ -64,7 +150,7 @@
         "entry_type": { "type": "string" },
         "raw_entry_type": { "type": ["integer", "null"], "minimum": 0, "maximum": 255 },
         "entry_type_reason": { "type": ["string", "null"] },
-        "payload_status": { "enum": ["not_decoded", "empty_flush", "checkpoint_decoded", "invalid", "unavailable"] },
+        "payload_status": { "enum": ["not_decoded", "empty_flush", "checkpoint_decoded", "table_decoded", "invalid", "unavailable"] },
         "parse_status": { "enum": ["complete", "checksum_mismatch", "invalid_entry_length", "entry_exceeds_remaining_file", "truncated_entry", "resource_limit_reached"] }
       }
     },

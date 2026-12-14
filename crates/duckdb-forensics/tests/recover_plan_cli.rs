@@ -342,3 +342,17 @@ fn successful_or_inconclusive_oracle_suppresses_advice() {
         assert_eq!(plan.risks.len(), 1);
     }
 }
+
+#[test]
+fn recovery_trials_refuse_evidence_workspace_and_oversized_copies() {
+    use duckdb_forensics::recover::recover_test;
+    let directory = tempfile::tempdir().unwrap();
+    let root = evidence(&directory);
+    let before = snapshot(&root);
+    for workspace in [root.clone(), root.join("work")] {
+        assert!(recover_test(&root, Path::new("absent"), &workspace, u64::MAX).is_err());
+    }
+    assert!(!root.join("work").exists());
+    assert!(recover_test(&root, Path::new("absent"), directory.path(), 1).is_err());
+    assert_eq!(before, snapshot(&root));
+}

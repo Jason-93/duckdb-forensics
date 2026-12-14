@@ -6,6 +6,22 @@ A read-only, offline crash-site inspector for DuckDB database and WAL files. It 
 
 The parser is implemented in Rust without `duckdb-rs`, DuckDB C++, or `unsafe` code. It never opens the evidence through DuckDB.
 
+## 0.2 workflows
+
+```sh
+duckdb-forensics wal evidence.duckdb.wal --timeline --show-names
+duckdb-forensics wal evidence.duckdb.wal --timeline --resync --format json
+duckdb-forensics diagnose evidence.duckdb --format html --output report.html
+duckdb-forensics diagnose evidence.duckdb --map-blocks /path/to/duckdb
+duckdb-forensics recover-test ./evidence --duckdb /path/to/duckdb --workspace ./trials
+```
+
+- `--timeline` groups retained entries by exact Flush boundaries. Offsets are half-open. Counts include individually validated frames from the primary scan, even after gaps. A later Flush after a gap remains unverified. Chunk dimensions are declarations, including internal columns. They cannot establish committed rows. Use `--show-names` to expose verified USE_TABLE identifiers.
+- Experimental `--resync` searches up to 8 MiB after the first discontinuity, with 32 MiB of checksum work and at most 256 candidates. The candidates never change primary counts, Flush boundaries or recovery advice.
+- [Diagnostics](schemas/diagnostic.schema.json) scan all complete blocks and the exact companion WAL. HTML is standalone. Output requires a new path outside the .wal and .duckdb extensions. Optional `--map-blocks` exposes object names using storage metadata from a **main-file-only** temporary copy. It covers checkpointed segments only. A shared block issue flags potential impact, without proving logical damage. Limits are 16 GiB per main file, 256 tables, 256 segments and 64 KiB per output stream. Check the mapping status for missing coverage.
+- [Recovery experiments](schemas/recovery-experiment.schema.json) require one top-level database, a trusted v2.0.0 CLI and a workspace outside the evidence directory. They compare disposable copies with the WAL, without it and, only when eligible, with the copied WAL shortened to the candidate offset. Conflicting pairs are excluded. The paired trial can include unknown identity, so check `wal_pairing`. Each scan aggregates base-table counts and evaluates column hashes. A null count means no conclusive scan. Row counts alone cannot rank results. Originals are rehashed, and temporary trials are removed on normal return. Process diagnostics can include sensitive metadata.
+- Default copy budget is 16 GiB per scenario (`--max-copy-bytes`). Each engine call has a 30 s timeout. Aggregate scans use a 512 MB DuckDB memory setting, 256 MB spill setting, two threads and at most 256 base tables. These settings do not sandbox a native executable. Use trusted binaries and isolate untrusted evidence.
+
 ## Supported scope
 
 - Official DuckDB **v2.0.0** native single-file `.duckdb` databases.
@@ -52,7 +68,7 @@ Linux, macOS and Windows are built and tested by the CI matrix. A local run on o
 
 ## Non-goals
 
-These phases do not support DuckDB v1.x main files, WAL v1/v3 framing, encrypted-content decoding, big-endian files, alternate block-header sizes, DuckLake, Parquet, MotherDuck, Catalog deserialization, free-list/meta-block payload decoding, Row Groups, column compression, business-data output, row recovery, WAL replay, automatic repair, checkpointing, truncation, or replacement database generation. Recovery plans are advisory only; no candidate action is executed by the tool.
+The offline Rust parser does not support DuckDB v1.x main files, WAL v1/v3 framing, encrypted-content decoding, big-endian files, alternate block-header sizes, DuckLake, Parquet, MotherDuck, Catalog deserialization, free-list/meta-block payload decoding, Row Groups, column compression, business-data output, row recovery, WAL replay, automatic repair, checkpointing, truncation, or replacement database generation. Recovery plans are advisory only; only the separate experimental recover-test command can shorten a disposable WAL copy.
 
 A passing report is not a claim that the database is healthy or that DuckDB can open it. See [FORMAT_NOTES.md](FORMAT_NOTES.md) for source-backed layout details and unchecked areas.
 
@@ -90,7 +106,7 @@ The inspection JSON contract is documented in [`schemas/inspection-report.schema
 ## Inspect a WAL without replay
 
 ```sh
-duckdb-forensics wal <WAL_PATH> [--format text|json] [--output PATH]
+duckdb-forensics wal <WAL_PATH> [--timeline [--show-names]] [--resync] [--format text|json] [--output PATH]
 ```
 
 Examples:
@@ -122,11 +138,11 @@ The command inventories and hashes every regular file recursively, analyzes one 
 
 The WAL version header exposes `db_identifier_hex`. The plan compares it with the main header and compares the WAL checkpoint iteration with the selected database header. `observed_facts.wal_pairing` is `matched`, `mismatched`, `checkpoint_inconsistent`, or `unknown`, and is null when no pair was examined. Different iterations leave checkpoint history unresolved. The analyzer reuses initial inventory hashes and independently rehashes the evidence after analysis.
 
-A `candidate_wal_truncation` requires a complete main-file check, matching identifiers and iterations, unchanged evidence, and exactly one truncated or checksum-failing terminal frame immediately after a continuously verified `last_good_flush`. An intact unflushed suffix alone yields no action. If the optional Oracle runs, an open success or inconclusive result also suppresses advice. Any manual truncation risks losing the entire interval `[target_offset, wal_file_size)`. Use only a copy and reverify it. The tool never executes this action.
+A `candidate_wal_truncation` requires a complete main-file check, matching identifiers and iterations, unchanged evidence, and exactly one truncated or checksum-failing terminal frame immediately after a continuously verified `last_good_flush`. An intact unflushed suffix alone yields no action. If the optional Oracle runs, an open success or inconclusive result also suppresses advice. Any manual truncation risks losing the entire interval `[target_offset, wal_file_size)`. Use only a copy and reverify it. The recover-plan command never executes this action.
 
 ## Optional official DuckDB Oracle
 
-Both new commands accept `--duckdb PATH` only for an explicitly supplied official DuckDB v2.0.0 executable. There is no automatic discovery or download. The tool first checks `SELECT version()` in `:memory:`, copies the database and associated WAL to a temporary workspace, disables known-extension autoinstall/autoload through controlled initialization, and only then opens the copy with `ATTACH ... (READ_ONLY)` and a minimal read-only query. Original paths are never passed to DuckDB.
+Both `verify` and `recover-plan` accept `--duckdb PATH` only for an explicitly supplied official DuckDB v2.0.0 executable. There is no automatic discovery or download. The tool first checks `SELECT version()` in `:memory:`, copies the database and associated WAL to a temporary workspace, disables known-extension autoinstall/autoload through controlled initialization, and only then opens the copy with `ATTACH ... (READ_ONLY)` and a minimal read-only query. Original paths are never passed to DuckDB.
 
 Every invocation records its full argv, exit status, stderr/stdout (bounded to 64 KiB per stream with truncation flags and explicit UTF-8 validity/raw hex), and a default 30-second timeout. JSON field order and schemas are stable, but byte-for-byte comparisons across Oracle runs must account for temporary workspace paths and external process output. Timeout processes are killed and reaped. The comparison is `agreement`, `disagreement`, or `not_comparable` with a rationale. Oracle success does not override checksum findings or prove unvisited content healthy; unexplained Rust/Oracle differences are reported as `disagreement` rather than hidden.
 
@@ -150,7 +166,7 @@ WAL JSON independently uses schema version `1` and reports version/encryption st
 
 `last_good_flush` requires a continuously complete, checksum-valid, type-validated prefix ending in an exact WAL_FLUSH. It is not necessarily the last commit acknowledged by the application and is not a safe recovery point. `confirmed_flushes` can additionally contain later physically valid Flush objects after an earlier error; they do not restore continuity. Checksum mismatch alone does not prove torn write, and a zero-filled tail is only evidence.
 
-Verify JSON independently uses schema version `1` and adds selected-header details, bounded block anomalies, metadata-chain termination/capacity/cycle status, trailing-data classification, and explicit integrity coverage. Recovery-plan JSON independently uses schema version `1`; its candidate actions are data objects, not executable instructions. All four report contracts, including `inspect`, are validated in tests.
+Verify JSON independently uses schema version `1` and adds selected-header details, bounded block anomalies, metadata-chain termination/capacity/cycle status, trailing-data classification, and explicit integrity coverage. Recovery-plan JSON independently uses schema version `1`; its candidate actions are data objects, not executable instructions. All six report contracts, including `inspect`, are validated in tests.
 
 Stable main-file finding codes include `invalid_magic`, `checksum_mismatch`, `truncated_file`, `unsupported_storage_version`, `unsupported_encryption`, `invalid_block_alloc_size`, `invalid_block_count`, `invalid_metadata_pointer`, `invalid_block_reference`, `geometry_overflow`, `no_valid_database_header`, and `limit_reached`.
 
@@ -160,7 +176,7 @@ Additional verify findings include `truncated_block`, `block_out_of_bounds`, `tr
 
 ## Read-only and output safety
 
-- `DB_PATH`, `WAL_PATH`, and `EVIDENCE_DIR` inputs are opened read-only. Without `--duckdb`, the tool does not invoke DuckDB, create a WAL, trigger a checkpoint, replay a WAL, or modify any input.
+- `DB_PATH`, `WAL_PATH`, and `EVIDENCE_DIR` inputs are opened read-only. Without `--duckdb` or `--map-blocks`, the tool does not invoke DuckDB, create a WAL, trigger a checkpoint, replay a WAL, or modify any input.
 - Oracle writes are confined to a temporary copy workspace. The original evidence is hashed again after recovery-plan analysis.
 - For `inspect` and `wal`, the only optional write is the report supplied through `--output`. `verify` and `recover-plan` write reports only to stdout.
 - An output path that resolves to the input is rejected. Symlink resolution and opened-file identity checks protect existing aliases and hard links on Unix and Windows. The opened output identity is checked again before truncation; non-regular inputs and outputs are rejected.

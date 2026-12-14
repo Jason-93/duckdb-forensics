@@ -160,6 +160,7 @@ pub enum WalPayloadErrorKind {
     InvalidVarInt,
     IntegerOverflow,
     InvalidIdentifierLength,
+    InvalidIdentifier,
     TrailingData,
 }
 
@@ -256,6 +257,55 @@ pub fn is_confirmed_wal_flush(bytes: &[u8]) -> bool {
     bytes.len() == 5 && bytes[3..5] == MESSAGE_TERMINATOR.to_le_bytes()
 }
 
+/// Decode only the two-part qualified name written by the v2.0 USE_TABLE writer.
+pub fn parse_use_table(bytes: &[u8]) -> Result<(&str, &str), WalPayloadError> {
+    let mut c = Cursor::new(bytes);
+    c.expect_field(100)?;
+    if c.read_u8()? != 25 {
+        return Err(c.error(WalPayloadErrorKind::UnexpectedField));
+    }
+    c.expect_field(103)?;
+    c.expect_field(100)?;
+    if c.read_u64()? != 2 {
+        return Err(c.error(WalPayloadErrorKind::InvalidIdentifierLength));
+    }
+    let schema = c.identifier()?;
+    let table = c.identifier()?;
+    c.expect_field(MESSAGE_TERMINATOR)?;
+    c.expect_field(MESSAGE_TERMINATOR)?;
+    if !c.is_empty() {
+        return Err(c.error(WalPayloadErrorKind::TrailingData));
+    }
+    Ok((schema, table))
+}
+
+/// DataChunk prefix only. Declared dimensions do not prove row contents or commits.
+pub fn chunk_dimensions(bytes: &[u8]) -> Option<(u64, u64)> {
+    let mut c = Cursor::new(bytes);
+    c.expect_field(100).ok()?;
+    match WalType::from_raw(c.read_u8().ok()?)? {
+        WalType::InsertTuple | WalType::DeleteTuple => c.expect_field(101).ok()?,
+        WalType::UpdateTuple => {
+            c.expect_field(101).ok()?;
+            let depth = c.read_u64().ok()?;
+            if !(1..=64).contains(&depth) {
+                return None;
+            }
+            for _ in 0..depth {
+                c.read_u64().ok()?;
+            }
+            c.expect_field(102).ok()?;
+        }
+        _ => return None,
+    }
+    c.expect_field(100).ok()?;
+    let rows = c.read_u64().ok()?;
+    c.expect_field(101).ok()?;
+    let columns = c.read_u64().ok()?;
+    c.expect_field(100).ok()?;
+    (rows > 0 && columns > 0).then_some((rows, columns))
+}
+
 pub fn parse_wal_checkpoint_marker(
     bytes: &[u8],
 ) -> Result<Option<WalCheckpointMarker>, WalPayloadError> {
@@ -307,6 +357,23 @@ impl<'a> Cursor<'a> {
 
     fn is_empty(&self) -> bool {
         self.position == self.bytes.len()
+    }
+
+    fn identifier(&mut self) -> Result<&'a str, WalPayloadError> {
+        let len = usize::try_from(self.read_u64()?)
+            .map_err(|_| self.error(WalPayloadErrorKind::IntegerOverflow))?;
+        let end = self
+            .position
+            .checked_add(len)
+            .ok_or_else(|| self.error(WalPayloadErrorKind::IntegerOverflow))?;
+        let value = self
+            .bytes
+            .get(self.position..end)
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .filter(|s| !s.is_empty() && !s.contains('\0'))
+            .ok_or_else(|| self.error(WalPayloadErrorKind::InvalidIdentifier))?;
+        self.position = end;
+        Ok(value)
     }
 
     fn read_byte(&mut self) -> Result<u8, WalPayloadError> {

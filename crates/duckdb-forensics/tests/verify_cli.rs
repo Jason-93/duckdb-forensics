@@ -379,3 +379,28 @@ fn corruption_exit_is_opt_in_and_preserves_json() {
         assert_eq!(default.stdout, strict.stdout);
     }
 }
+
+#[test]
+fn diagnose_writes_a_new_offline_report_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir, "data.duckdb", NORMAL);
+    let wal = dir.path().join("data.duckdb.wal");
+    let html = dir.path().join("report.html");
+    let run = |output: &Path| {
+        Command::new(binary())
+            .arg("diagnose")
+            .arg(&db)
+            .args(["--format", "html", "--output"])
+            .arg(output)
+            .output()
+            .unwrap()
+    };
+    assert!(!run(&wal).status.success());
+    assert!(!wal.exists());
+    assert!(run(&html).status.success());
+    let bytes = fs::read_to_string(&html).unwrap();
+    assert!(bytes.starts_with("<!doctype html>") && bytes.contains("Database diagnostics"));
+    assert!(!run(&html).status.success());
+    assert_eq!(fs::read_to_string(&html).unwrap(), bytes);
+    assert_eq!(fs::read(db).unwrap(), NORMAL);
+}

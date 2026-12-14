@@ -12,6 +12,14 @@ const NORMAL_DB: &[u8] = include_bytes!("fixtures/normal.duckdb");
 const NORMAL_WAL: &[u8] = include_bytes!("fixtures/normal.wal");
 const SCHEMAS: &[(&str, &str)] = &[
     (
+        "diagnostic",
+        include_str!("../../../schemas/diagnostic.schema.json"),
+    ),
+    (
+        "recovery-experiment",
+        include_str!("../../../schemas/recovery-experiment.schema.json"),
+    ),
+    (
         "report-common",
         include_str!("../../../schemas/report-common.schema.json"),
     ),
@@ -175,4 +183,55 @@ fn version_one_additive_fields_accept_legacy_wal_json() {
     );
     assert_eq!(decoded.summary.entries_omitted, 0);
     assert!(decoded.report_limits.is_empty());
+}
+
+#[test]
+fn timeline_and_resync_reports_validate() {
+    use duckdb_forensics::wal::{WalOptions, inspect_wal_with_options};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.wal");
+    let mut data = include_bytes!("fixtures/dml-v2.wal").to_vec();
+    data[161] ^= 1;
+    fs::write(&path, data).unwrap();
+    let r = inspect_wal_with_options(
+        &path,
+        Default::default(),
+        WalOptions {
+            timeline: true,
+            show_names: true,
+            resync: true,
+        },
+    )
+    .unwrap();
+    assert_valid("wal-report", &serde_json::to_value(r).unwrap());
+}
+
+#[test]
+fn diagnosis_and_experiment_contracts_are_serializable() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.duckdb");
+    fs::write(&db, NORMAL_DB).unwrap();
+    fs::write(dir.path().join("test.duckdb.wal"), NORMAL_WAL).unwrap();
+    let mut diagnostic = duckdb_forensics::diagnose::diagnose(&db, None).unwrap();
+    assert_valid("diagnostic", &serde_json::to_value(&diagnostic).unwrap());
+    assert!(!diagnostic.findings.is_empty());
+    diagnostic.findings[0].message = "<script>alert(1)</script>".into();
+    let html = diagnostic.html();
+    assert!(!html.contains("<script>"));
+    assert!(html.contains("&lt;script&gt;"));
+    let report = duckdb_forensics::recover::recover_test(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_duckdb-forensics")),
+        workspace.path(),
+        1024 * 1024,
+    )
+    .unwrap();
+    assert_eq!(report.trials.len(), 1);
+    assert_eq!(report.trials[0].scenario, "database_only");
+    assert_eq!(report.trials[0].opened, None);
+    assert_valid(
+        "recovery-experiment",
+        &serde_json::to_value(report).unwrap(),
+    );
 }

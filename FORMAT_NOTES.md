@@ -288,7 +288,7 @@ Defaults are a 1 TiB file budget, 1,000,000 Entry candidates, and 256 MiB declar
 
 The WAL version header exposes `db_identifier_hex`. The plan compares it with the main header and compares the WAL checkpoint iteration with the selected database header. `observed_facts.wal_pairing` is `matched`, `mismatched`, `checkpoint_inconsistent`, or `unknown`, and is null when no pair was examined. Different iterations leave checkpoint history unresolved. The analyzer reuses initial inventory hashes and independently rehashes the evidence after analysis.
 
-A `candidate_wal_truncation` requires a complete main-file check, matching identifiers and iterations, unchanged evidence, and exactly one truncated or checksum-failing terminal frame immediately after a continuously verified `last_good_flush`. An intact unflushed suffix alone yields no action. If the optional Oracle runs, an open success or inconclusive result also suppresses advice. Any manual truncation risks losing the entire interval `[target_offset, wal_file_size)`. Use only a copy and reverify it. The tool never executes this action.
+A `candidate_wal_truncation` requires a complete main-file check, matching identifiers and iterations, unchanged evidence, and exactly one truncated or checksum-failing terminal frame immediately after a continuously verified `last_good_flush`. An intact unflushed suffix alone yields no action. If the optional Oracle runs, an open success or inconclusive result also suppresses advice. Any manual truncation risks losing the entire interval `[target_offset, wal_file_size)`. Use only a copy and reverify it. Only recover-test can exercise the boundary on an isolated transient WAL copy.
 
 An official engine is invoked only through an explicit `--duckdb PATH`. The executable must report exactly `v2.0.0` in an in-memory preflight. Evidence is copied to a temporary directory and original paths are not passed to the engine. Controlled initialization disables known-extension autoinstall/autoload before a copy is attached `READ_ONLY`. Commands, bounded outputs, exit status, and timeout state are observations. Oracle behavior is compared with the limited Rust checks as `agreement`, `disagreement`, or `not_comparable`; successful opening is not a complete database-health verdict and does not erase structural findings.
 
@@ -304,7 +304,7 @@ An official engine is invoked only through an explicit `--duckdb PATH`. The exec
 - Row Groups, column compression, and row-level data.
 - WAL replay, transaction reconstruction, business Payload decoding, or Catalog/Row Group semantics.
 - WAL v1 framing, encrypted WAL v3 decryption, and unknown WAL versions.
-- Repair, truncation, checkpointing, recovery, or generation of a replacement database.
+- Repair, truncation or checkpointing of original evidence, row recovery or replacement database generation.
 
 The source files `wal_replay.cpp` and `wal_entry.hpp` are used only to establish the offline frame/envelope behavior documented above. The inspector never invokes DuckDB replay.
 
@@ -315,3 +315,18 @@ The source files `wal_replay.cpp` and `wal_entry.hpp` are used only to establish
 - The physical cause of a checksum mismatch; `possible_torn_write` remains low-confidence inference.
 - Whether the database can be opened successfully by DuckDB. Passing the limited header checks is not a database-health verdict.
 - Any file larger than the inspector's configured 1 TiB resource budget: processing stops with `limit_reached`, and SHA-256/header results remain unknown.
+
+## 0.2 WAL metadata and fixture provenance
+
+The binary fixture `crates/duckdb-forensics/tests/fixtures/dml-v2.wal` was captured from the pinned arm64 v2.0.0 CLI after the following operations, terminating the temporary process before normal shutdown. Its SHA-256 is `39f0d83619cb43cc86f425132ede99578069442bf00dde9fffe00a03a429d1d6`. Database identifiers are random, so offsets can differ on regeneration.
+
+```sql
+CREATE SCHEMA sales;
+CREATE TABLE sales."订单"(i INT);
+CHECKPOINT;
+INSERT INTO sales."订单" VALUES (1),(2);
+UPDATE sales."订单" SET i=3 WHERE i=2;
+DELETE FROM sales."订单" WHERE i=1;
+```
+
+In this fixture USE_TABLE uses field 103, nested field 100, a count of two, two LEB128-length UTF-8 strings and two object terminators. The decoder accepts the whole object within the 4096-byte prefix. Unrecognized forms break continuity. DML uses chunk field 101 for insert/delete and 102 after an update column path. Chunk fields 100 and 101 give declared cardinality and type-list length. Vector contents remain undecoded. The three Flush ends in this sample are 153, 291 and 408. Resync uses an independent bounded byte search, little-endian length, checksum, supported type, root terminator and special-object checks. Nested bytes can resemble valid frames. Candidates provide no continuity guarantee.

@@ -221,3 +221,61 @@ pub fn render_recovery_plan_text(report: &RecoveryPlanReport) -> String {
     }
     output
 }
+
+#[derive(Debug, Serialize)]
+pub struct RecoveryExperiment {
+    pub schema_version: String,
+    pub tool_version: String,
+    pub evidence_unchanged: bool,
+    pub database_sha256: String,
+    pub wal_sha256: Option<String>,
+    pub wal_pairing: Option<WalPairing>,
+    pub trials: Vec<TrialResult>,
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TrialResult {
+    pub scenario: String,
+    pub target_offset: Option<u64>,
+    pub opened: Option<bool>,
+    pub tables_scanned: Option<u64>,
+    pub rows_scanned: Option<u64>,
+    pub oracle: OracleReport,
+}
+
+pub fn render_experiment(report: &RecoveryExperiment) -> String {
+    let mut out =
+        String::from("Recovery tests on temporary copies only. Counts do not prove recovery.\n");
+    let _ = writeln!(
+        out,
+        "Evidence unchanged: {}   WAL pairing: {:?}",
+        report.evidence_unchanged, report.wal_pairing
+    );
+    for t in &report.trials {
+        let count = |v: Option<u64>| v.map_or_else(|| "unknown".to_string(), |n| n.to_string());
+        let _ = writeln!(
+            out,
+            "{}: opened={} tables={} rows={} truncate_at={}",
+            t.scenario,
+            match t.opened {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "unknown",
+            },
+            count(t.tables_scanned),
+            count(t.rows_scanned),
+            count(t.target_offset)
+        );
+        if t.tables_scanned.is_none() {
+            let _ = writeln!(
+                out,
+                "  Inconclusive scan. Inspect JSON process diagnostics."
+            );
+        }
+    }
+    for f in &report.findings {
+        let _ = writeln!(out, "  {}: {}", f.code, f.message);
+    }
+    out
+}

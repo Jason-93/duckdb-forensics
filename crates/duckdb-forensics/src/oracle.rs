@@ -101,6 +101,41 @@ pub fn run_oracle_with_limits(
     verification: &VerifyReport,
     limits: OracleLimits,
 ) -> Result<OracleReport, OracleError> {
+    run_copy(executable, database, wal, verification, limits, None)
+}
+
+pub(crate) struct Trial<'a> {
+    pub workspace: &'a Path,
+    pub wal_hash: Option<&'a str>,
+    pub truncate: Option<u64>,
+    pub map_blocks: bool,
+}
+
+// Names come only from base-table metadata. Double embedded quotes in both
+// identifiers and return aggregates only. Force evaluation of all visible columns.
+const SCAN_SQL: &str = r#"
+SET memory_limit='512MB';
+SET max_temp_directory_size='256MB';
+SET threads=2;
+SET VARIABLE scan_sql = (
+    SELECT CASE WHEN count(*) > 256 THEN error('table limit exceeded')
+        ELSE coalesce('SELECT count(*),sum(n),count(h) FROM (' ||
+        string_agg('SELECT count(*) n, bit_xor(hash(*COLUMNS(*))) h FROM evidence."' ||
+            replace(schema_name, '"', '""') || '"."' || replace(table_name, '"', '""') || '"', ' UNION ALL ')
+        || ')', 'SELECT 0,0,0') END
+    FROM duckdb_tables() WHERE database_name='evidence' AND NOT internal
+);
+SELECT * FROM query(getvariable('scan_sql'));
+"#;
+
+pub(crate) fn run_copy(
+    executable: &Path,
+    database: &Path,
+    wal: Option<&Path>,
+    verification: &VerifyReport,
+    limits: OracleLimits,
+    trial: Option<Trial<'_>>,
+) -> Result<OracleReport, OracleError> {
     let executable = executable
         .canonicalize()
         .map_err(|source| OracleError::Canonicalize {
@@ -113,7 +148,11 @@ pub fn run_oracle_with_limits(
             path: database.to_path_buf(),
             source,
         })?;
-    let workspace = tempfile::tempdir().map_err(OracleError::Temporary)?;
+    let workspace = match &trial {
+        Some(t) => tempfile::tempdir_in(t.workspace),
+        None => tempfile::tempdir(),
+    }
+    .map_err(OracleError::Temporary)?;
     let home = workspace.path().join("home");
     let copies = workspace.path().join("copies");
     fs::create_dir_all(&home).map_err(OracleError::Temporary)?;
@@ -162,7 +201,9 @@ pub fn run_oracle_with_limits(
         path: database.clone(),
         source,
     })?;
-    let mut hashes_match = stream_sha256(&database)? == stream_sha256(&copied_database)?;
+    let db_hash = stream_sha256(&copied_database)?;
+    let mut hashes_match = stream_sha256(&database)? == db_hash
+        && (trial.is_none() || verification.input.sha256.as_deref() == Some(&db_hash));
     if let Some(wal) = wal {
         let wal = wal
             .canonicalize()
@@ -175,7 +216,32 @@ pub fn run_oracle_with_limits(
             path: wal.clone(),
             source,
         })?;
-        hashes_match = hashes_match && stream_sha256(&wal)? == stream_sha256(&destination)?;
+        let hash = stream_sha256(&destination)?;
+        hashes_match = hashes_match
+            && stream_sha256(&wal)? == hash
+            && trial.as_ref().is_none_or(|t| t.wal_hash == Some(&hash));
+        if hashes_match && let Some(end) = trial.as_ref().and_then(|t| t.truncate) {
+            let truncate_copy = || -> io::Result<()> {
+                let mut permissions = destination.metadata()?.permissions();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    permissions.set_mode(0o600);
+                }
+                #[cfg(windows)]
+                permissions.set_readonly(false);
+                fs::set_permissions(&destination, permissions)?;
+                let copy = fs::OpenOptions::new().write(true).open(&destination)?;
+                if end >= copy.metadata()?.len() {
+                    return Err(io::Error::other("invalid candidate boundary"));
+                }
+                copy.set_len(end)
+            };
+            truncate_copy().map_err(|source| OracleError::Copy {
+                path: destination,
+                source,
+            })?;
+        }
     }
     report.copy_hashes_match = Some(hashes_match);
     if !hashes_match {
@@ -208,6 +274,38 @@ pub fn run_oracle_with_limits(
     let opened = open_run.exit_code == Some(0) && !open_run.timed_out;
     let inconclusive = open_run.timed_out || open_run.error.is_some();
     report.runs.push(open_run);
+    if let Some(trial) = trial
+        && opened
+        && !inconclusive
+    {
+        let (purpose, mode, query) = if trial.map_blocks {
+            ("map_block_segments", "-json", include_str!("map.sql"))
+        } else {
+            ("scan_base_tables", "-csv", SCAN_SQL)
+        };
+        let sql = format!(
+            "ATTACH '{}' AS evidence (READ_ONLY); {query}",
+            sql_string(&copied_database)
+        );
+        report.runs.push(execute(
+            purpose,
+            &executable,
+            &[
+                "-no-agent".into(),
+                mode.into(),
+                "-noheader".into(),
+                "-batch".into(),
+                "-bail".into(),
+                "-init".into(),
+                init.display().to_string(),
+                ":memory:".into(),
+                sql,
+            ],
+            workspace.path(),
+            &home,
+            limits,
+        ));
+    }
     let selected = verification.selected_header.is_some();
     let rust_complete = verification.status == VerifyStatus::Complete;
     if inconclusive {

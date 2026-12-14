@@ -610,3 +610,152 @@ fn mid_frame_truncation_and_short_fixed_header_both_avoid_panics() {
         Some(51)
     );
 }
+
+const DML: &[u8] = include_bytes!("fixtures/dml-v2.wal");
+
+#[test]
+fn real_dml_timeline_is_private_by_default_and_counts_frames() {
+    use duckdb_report::wal::GroupStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(&dir, "dml.wal", DML);
+    let (hidden, json) = run_json_with_args(&path, &["--timeline"]);
+    assert!(!json.contains("订单") && !json.contains("sales"));
+    assert_eq!(hidden.operation_counts["wal_flush"], 3);
+    assert_eq!(hidden.operation_counts["insert_tuple"], 1);
+    let groups = hidden.timeline.unwrap();
+    assert_eq!(groups.len(), 3);
+    assert!(groups.iter().all(|g| g.status == GroupStatus::Flushed));
+    assert_eq!(groups[0].end_offset, 153);
+    let (visible, _) = run_json_with_args(&path, &["--timeline", "--show-names"]);
+    let name = visible.entries[0].table_name.as_ref().unwrap();
+    assert_eq!((&*name.schema, &*name.table), ("sales", "订单"));
+    for (index, rows, cols) in [(1, 2, 1), (4, 1, 2), (7, 1, 1)] {
+        let chunk = visible.entries[index].chunk.as_ref().unwrap();
+        assert_eq!((chunk.declared_rows, chunk.declared_columns), (rows, cols));
+    }
+    assert!(!run(&path, &["--show-names"]).status.success());
+}
+
+#[test]
+fn resync_never_promotes_a_candidate_or_crosses_a_gap() {
+    use duckdb_report::wal::GroupStatus;
+    let dir = tempfile::tempdir().unwrap();
+    for corrupt_length in [true, false] {
+        let mut bytes = DML.to_vec();
+        if corrupt_length {
+            bytes[153..161].fill(255);
+        } else {
+            bytes[161] ^= 1;
+        }
+        let path = fixture(&dir, "damage.wal", &bytes);
+        let base = run_json(&path);
+        let (r, json) = run_json_with_args(&path, &["--timeline", "--resync"]);
+        assert!(!json.contains("订单"));
+        assert_eq!(r.last_good_flush, base.last_good_flush);
+        assert_eq!(r.last_good_flush.unwrap().end_offset, 153);
+        assert_eq!(r.operation_counts, base.operation_counts);
+        let groups = r.timeline.unwrap();
+        assert_eq!(groups[1].status, GroupStatus::Damaged);
+        assert!(
+            groups[2..]
+                .iter()
+                .all(|g| g.status == GroupStatus::Unverified)
+        );
+        let scan = r.resync.unwrap();
+        assert!(!scan.limited);
+        assert_eq!(scan.candidates.first().unwrap().offset, 194);
+        assert_eq!(scan.candidates.last().unwrap().end_offset, 408);
+    }
+}
+
+#[test]
+fn timeline_distinguishes_unflushed_from_missing_entries() {
+    use duckdb_forensics::wal::{WalOptions, inspect_wal_with_options};
+    use duckdb_report::wal::GroupStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(&dir, "partial.wal", &DML[..132]);
+    let options = WalOptions {
+        timeline: true,
+        ..Default::default()
+    };
+    let full = inspect_wal_with_options(&path, Default::default(), options).unwrap();
+    assert_eq!(full.timeline.unwrap()[0].status, GroupStatus::Unflushed);
+    let limited = inspect_wal_with_options(
+        &path,
+        WalInspectionLimits {
+            max_report_entries: 1,
+            ..Default::default()
+        },
+        options,
+    )
+    .unwrap();
+    assert_eq!(limited.timeline.unwrap()[0].status, GroupStatus::Partial);
+    assert_eq!(limited.operation_counts, full.operation_counts);
+}
+
+#[test]
+fn unknown_or_invalid_objects_cannot_establish_commit_boundaries() {
+    use duckdb_report::wal::GroupStatus;
+    let dir = tempfile::tempdir().unwrap();
+    for payload in [
+        vec![
+            100, 0, 25, 103, 0, 100, 0, 2, 1, 255, 1, b't', 255, 255, 255, 255,
+        ],
+        vec![
+            100, 0, 25, 103, 0, 100, 0, 2, 1, b's', 1, b't', 255, 255, 255, 255, 0,
+        ],
+        vec![100, 0, 98, 255, 255],
+        vec![100, 0, 0, 255, 255],
+        vec![100, 0, 127, 255, 255],
+    ] {
+        let mut data = version_header(2);
+        data.extend(frame(&payload));
+        data.extend(frame(&[100, 0, 100, 255, 255]));
+        let path = fixture(&dir, "bad-object.wal", &data);
+        let (report, _) = run_json_with_args(&path, &["--timeline", "--show-names"]);
+        assert_eq!(report.status, WalStatus::Incomplete);
+        assert_eq!(report.last_good_flush, None);
+        assert!(report.entries[0].table_name.is_none());
+        assert!(
+            report
+                .timeline
+                .unwrap()
+                .iter()
+                .all(|g| g.status == GroupStatus::Unverified)
+        );
+    }
+}
+
+#[test]
+fn resync_is_bounded_and_never_runs_on_unsupported_or_limited_input() {
+    use duckdb_forensics::wal::{WalOptions, inspect_wal_with_options};
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = version_header(2);
+    bytes.extend([255; 16]);
+    for _ in 0..260 {
+        bytes.extend(frame(&[100, 0, 100, 255, 255]));
+    }
+    let path = fixture(&dir, "many.wal", &bytes);
+    let (report, _) = run_json_with_args(&path, &["--resync"]);
+    assert_eq!(report.last_good_flush, None);
+    let scan = report.resync.unwrap();
+    assert!(scan.limited);
+    assert_eq!(scan.candidates.len(), 256);
+    let limited = inspect_wal_with_options(
+        &path,
+        WalInspectionLimits {
+            max_entries: 0,
+            ..Default::default()
+        },
+        WalOptions {
+            resync: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(limited.resync.is_none());
+    bytes[5] = 3;
+    let path = fixture(&dir, "v3.wal", &bytes);
+    let (unsupported, _) = run_json_with_args(&path, &["--resync"]);
+    assert!(unsupported.resync.is_none());
+}

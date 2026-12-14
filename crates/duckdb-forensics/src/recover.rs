@@ -224,7 +224,15 @@ pub fn recover_plan_with_options(
             let wal =
                 inspect_wal_path_with_inventory(&wal_path, limits.wal, inventoried(&wal_path))?;
             append_wal(&mut report, &wal);
-            let pairing = assess_pairing(&verification, &wal, &mut report);
+            let pairing = assess_pairing(
+                &verification,
+                &wal,
+                &mut report.findings,
+                &mut report.unknowns,
+            );
+            if pairing != WalPairing::Matched && wal.status != WalStatus::Empty {
+                report.status = RecoveryPlanStatus::Incomplete;
+            }
             report.observed_facts.wal_pairing = Some(pairing);
             report.observed_facts.wal = Some(wal);
         } else {
@@ -321,10 +329,11 @@ pub fn recover_plan_with_options(
     Ok(report)
 }
 
-fn assess_pairing(
+pub(crate) fn assess_pairing(
     db: &VerifyReport,
     wal: &WalReport,
-    report: &mut RecoveryPlanReport,
+    findings: &mut Vec<Finding>,
+    unknowns: &mut Vec<Unknown>,
 ) -> WalPairing {
     let field = |name: &str| {
         db.observations
@@ -341,7 +350,7 @@ fn assess_pairing(
             if wal.version == Some(2) && db.selected_header.is_some() =>
         {
             if db_id != id {
-                report.findings.push(recovery_finding(
+                findings.push(recovery_finding(
                     "wal_identifier_mismatch",
                     "Database and WAL identifiers differ. Check the source of both files.",
                     vec![
@@ -354,7 +363,7 @@ fn assess_pairing(
                 if current == recorded {
                     WalPairing::Matched
                 } else {
-                    report.findings.push(recovery_finding("wal_checkpoint_inconsistent",
+                    findings.push(recovery_finding("wal_checkpoint_inconsistent",
                         "WAL checkpoint iteration differs from the selected Database Header. The checkpoint history is unresolved.",
                         vec![Evidence::new("database_iteration", current), Evidence::new("wal_iteration", recorded)]));
                     WalPairing::CheckpointInconsistent
@@ -366,14 +375,11 @@ fn assess_pairing(
         _ => WalPairing::Unknown,
     };
     if pairing == WalPairing::Unknown && wal.status != WalStatus::Empty {
-        report.unknowns.push(Unknown {
+        unknowns.push(Unknown {
             code: "wal_pairing_unknown".to_owned(),
             structure_path: "observed_facts.wal_pairing".to_owned(),
             reason: "Matching requires a verified main header, a selected Database Header, a WAL v2 identifier and a checkpoint iteration.".to_owned(),
         });
-    }
-    if pairing != WalPairing::Matched && wal.status != WalStatus::Empty {
-        report.status = RecoveryPlanStatus::Incomplete;
     }
     pairing
 }
@@ -499,7 +505,7 @@ fn top_level_databases(directory: &Path, max_entries: usize) -> Result<Vec<PathB
         .collect())
 }
 
-fn wal_path(database: &Path) -> PathBuf {
+pub(crate) fn wal_path(database: &Path) -> PathBuf {
     let mut name = database.as_os_str().to_os_string();
     name.push(".wal");
     PathBuf::from(name)
@@ -683,4 +689,162 @@ fn stream_sha256(path: &Path, max_bytes: u64) -> Result<String, RecoverError> {
         }
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Evaluate independent, disposable copies. No arbitrary truncation offset is accepted.
+pub fn recover_test(
+    path: &Path,
+    executable: &Path,
+    workspace: &Path,
+    max_copy_bytes: u64,
+) -> Result<duckdb_report::recovery::RecoveryExperiment, RecoverError> {
+    use crate::oracle::{OracleLimits, Trial, run_copy};
+    use duckdb_report::recovery::{RecoveryExperiment, TrialResult};
+    let io_error = |source| RecoverError::Inventory {
+        path: path.to_owned(),
+        source,
+    };
+    let invalid = |reason: &str| io_error(io::Error::other(reason.to_owned()));
+    let root = path.canonicalize().map_err(io_error)?;
+    let parent = if workspace.exists() {
+        workspace.canonicalize().map_err(io_error)?
+    } else {
+        let parent = workspace
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()
+            .map_err(io_error)?;
+        if parent.starts_with(&root) {
+            return Err(invalid("workspace must be outside evidence"));
+        }
+        fs::create_dir(workspace).map_err(io_error)?;
+        workspace.canonicalize().map_err(io_error)?
+    };
+    if parent.starts_with(&root) || !parent.is_dir() {
+        return Err(invalid("workspace must be a directory outside evidence"));
+    }
+    let plan = recover_plan_path(&root)?;
+    let facts = plan.observed_facts;
+    let db = facts
+        .database
+        .ok_or_else(|| invalid("expected one top-level .duckdb file and a complete inventory"))?;
+    if !facts.evidence_unchanged {
+        return Err(invalid("evidence changed during inspection"));
+    }
+    let databases = top_level_databases(&root, DEFAULT_MAX_EVIDENCE_FILES)?;
+    let [database] = databases.as_slice() else {
+        return Err(invalid("database selection changed"));
+    };
+    let database_sha256 = db
+        .input
+        .sha256
+        .clone()
+        .ok_or_else(|| invalid("missing database hash"))?;
+    let wal = wal_path(database);
+    let wal_sha256 = facts.wal.as_ref().and_then(|w| w.input.sha256.clone());
+    let size = db
+        .input
+        .file_size
+        .saturating_add(facts.wal.as_ref().map_or(0, |w| w.input.file_size));
+    if size > max_copy_bytes {
+        return Err(RecoverError::InventoryLimit {
+            resource: "copy_bytes",
+            limit: max_copy_bytes,
+        });
+    }
+    let mut cases = Vec::new();
+    if facts.wal.is_some() && wal_sha256.is_none() {
+        return Err(invalid("missing WAL hash"));
+    }
+    if wal_sha256.is_some()
+        && !matches!(
+            facts.wal_pairing,
+            Some(WalPairing::Mismatched | WalPairing::CheckpointInconsistent)
+        )
+    {
+        cases.push(("original_pair", Some(wal.as_path()), None));
+    }
+    cases.push(("database_only", None, None));
+    if let Some(candidate) = plan.candidate_actions.first() {
+        cases.push((
+            "truncated_wal",
+            Some(wal.as_path()),
+            Some(candidate.target_offset),
+        ));
+    }
+    let mut trials = Vec::new();
+    for (scenario, companion, target_offset) in cases {
+        let oracle = run_copy(
+            executable,
+            database,
+            companion,
+            &db,
+            OracleLimits::default(),
+            Some(Trial {
+                workspace: &parent,
+                wal_hash: wal_sha256.as_deref(),
+                truncate: target_offset,
+                map_blocks: false,
+            }),
+        )?;
+        let opened = oracle
+            .runs
+            .get(1)
+            .filter(|run| !run.timed_out && run.error.is_none())
+            .and_then(|run| run.exit_code)
+            .map(|code| code == 0);
+        let counts = oracle.runs.get(2).and_then(|run| {
+            if run.exit_code != Some(0)
+                || run.timed_out
+                || run.error.is_some()
+                || run.stdout_truncated
+            {
+                return None;
+            }
+            let mut fields = run.stdout.trim().split(',');
+            let tables = fields.next()?.parse::<u64>().ok()?;
+            let rows = fields.next()?.parse::<u64>().ok()?;
+            let _nonempty = fields.next()?.parse::<u64>().ok()?;
+            fields.next().is_none().then_some((tables, rows))
+        });
+        let stop = oracle.copy_hashes_match != Some(true);
+        trials.push(TrialResult {
+            scenario: scenario.into(),
+            target_offset,
+            opened,
+            tables_scanned: counts.map(|v| v.0),
+            rows_scanned: counts.map(|v| v.1),
+            oracle,
+        });
+        if stop {
+            break;
+        }
+    }
+    let after = inventory(
+        &root,
+        DEFAULT_MAX_EVIDENCE_FILES,
+        DEFAULT_MAX_EVIDENCE_DEPTH,
+        DEFAULT_MAX_EVIDENCE_BYTES,
+    )?;
+    let unchanged = after.complete && after.files == facts.files;
+    let mut findings = plan.findings;
+    if !unchanged {
+        findings.push(recovery_finding(
+            "evidence_changed_during_analysis",
+            "Discard trial results because evidence changed.",
+            vec![],
+        ));
+        trials.clear();
+    }
+    Ok(RecoveryExperiment {
+        schema_version: "1".into(),
+        tool_version: env!("CARGO_PKG_VERSION").into(),
+        evidence_unchanged: unchanged,
+        database_sha256,
+        wal_sha256,
+        wal_pairing: facts.wal_pairing,
+        trials,
+        findings,
+    })
 }

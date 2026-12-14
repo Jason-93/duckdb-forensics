@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod diagnostic;
 pub mod oracle;
 pub mod recovery;
 pub mod verify;

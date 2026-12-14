@@ -131,10 +131,34 @@ pub fn inspect_wal_path_with_limits(
     inspect_wal_path_with_inventory(path, limits, None)
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WalOptions {
+    pub timeline: bool,
+    pub show_names: bool,
+    pub resync: bool,
+}
+
+pub fn inspect_wal_with_options(
+    path: &Path,
+    limits: WalInspectionLimits,
+    options: WalOptions,
+) -> Result<WalReport, WalInspectError> {
+    inspect_wal(path, limits, None, options)
+}
+
 pub(crate) fn inspect_wal_path_with_inventory(
     path: &Path,
     limits: WalInspectionLimits,
     inventory: Option<&duckdb_report::recovery::EvidenceFileReport>,
+) -> Result<WalReport, WalInspectError> {
+    inspect_wal(path, limits, inventory, WalOptions::default())
+}
+
+fn inspect_wal(
+    path: &Path,
+    limits: WalInspectionLimits,
+    inventory: Option<&duckdb_report::recovery::EvidenceFileReport>,
+    options: WalOptions,
 ) -> Result<WalReport, WalInspectError> {
     let canonical_path = path
         .canonicalize()
@@ -260,7 +284,128 @@ pub(crate) fn inspect_wal_path_with_inventory(
         return Ok(report);
     }
 
-    scan_v2_entries(report, &mut file, version_header.length, limits)
+    let mut report = scan_v2_entries(report, &mut file, version_header.length, limits, options)?;
+    if options.timeline {
+        report.timeline = Some(timeline(&report));
+    }
+    if options.resync
+        && report.status == WalStatus::Incomplete
+        && let Some(offset) = report.first_unparsed_offset
+    {
+        report.resync = Some(resync(&mut file, offset + 1, file_size, limits)?);
+    }
+    Ok(report)
+}
+
+fn timeline(report: &WalReport) -> Vec<duckdb_report::wal::WalGroup> {
+    use duckdb_report::wal::{GroupStatus, WalGroup};
+    let mut groups = Vec::new();
+    let mut first = 0;
+    for (i, e) in report.entries.iter().enumerate() {
+        let flush = e.payload_status == WalPayloadStatus::EmptyFlush;
+        let failed = report.first_unparsed_offset == Some(e.offset);
+        if !flush && !failed && i + 1 < report.entries.len() {
+            continue;
+        }
+        let status = if failed && e.parse_status == WalEntryParseStatus::ResourceLimitReached {
+            GroupStatus::Partial
+        } else if failed && e.parse_status != WalEntryParseStatus::Complete {
+            GroupStatus::Damaged
+        } else if report
+            .first_unparsed_offset
+            .is_some_and(|at| at <= e.offset)
+        {
+            GroupStatus::Unverified
+        } else if flush {
+            GroupStatus::Flushed
+        } else if report.summary.entries_omitted != 0
+            || report.status == WalStatus::ResourceLimitReached
+        {
+            GroupStatus::Partial
+        } else {
+            GroupStatus::Unflushed
+        };
+        groups.push(WalGroup {
+            first_entry: first as u64,
+            last_entry: e.index,
+            start_offset: report.entries[first].offset,
+            end_offset: e.actual_frame_end,
+            status,
+        });
+        first = i + 1;
+    }
+    groups
+}
+
+// Search a single bounded window. Never feed these candidates back into the primary scan.
+fn resync(
+    file: &mut File,
+    start: u64,
+    size: u64,
+    limits: WalInspectionLimits,
+) -> Result<duckdb_report::wal::ResyncReport, WalInspectError> {
+    use duckdb_format::wal::parse_use_table;
+    use duckdb_report::wal::{CandidateFrame, ResyncReport};
+    let mut window = vec![0; size.saturating_sub(start).min(8 * 1024 * 1024) as usize];
+    read_exact_at(file, start, &mut window)?;
+    let end = start + window.len() as u64;
+    let mut result = ResyncReport {
+        start_offset: start,
+        window_end: end,
+        limited: end < size,
+        candidates: Vec::new(),
+    };
+    let mut budget = 32 * 1024 * 1024usize;
+    let mut pos = 0;
+    while pos + 21 <= window.len() {
+        let i = pos;
+        pos += 1;
+        if window[i + 16..i + 18] != [100, 0] {
+            continue;
+        }
+        let frame = parse_wal_frame(window[i..i + 16].try_into().unwrap(), start + i as u64);
+        if frame.declared_length < 5 || frame.declared_length > limits.max_entry_size {
+            continue;
+        }
+        let Some(stop) = frame.declared_frame_end().filter(|v| *v <= end) else {
+            continue;
+        };
+        let data = &window[i + 16..(stop - start) as usize];
+        if !data.ends_with(&[255, 255]) {
+            continue;
+        }
+        let Some(kind) = parse_wal_entry_type(data).ok().and_then(|v| v.entry_type) else {
+            continue;
+        };
+        if matches!(kind, WalType::Invalid | WalType::WalVersion) {
+            continue;
+        }
+        if budget < data.len() || result.candidates.len() >= limits.max_report_entries.min(256) {
+            result.limited = true;
+            break;
+        }
+        budget -= data.len();
+        if duckdb_format::duckdb_checksum(data) != frame.stored_checksum {
+            continue;
+        }
+        let valid = match kind {
+            WalType::WalFlush => is_confirmed_wal_flush(data),
+            WalType::Checkpoint => matches!(parse_wal_checkpoint_marker(data), Ok(Some(_))),
+            WalType::UseTable => {
+                data.len() <= PAYLOAD_PREFIX_LIMIT && parse_use_table(data).is_ok()
+            }
+            _ => true,
+        };
+        if valid {
+            result.candidates.push(CandidateFrame {
+                offset: frame.offset,
+                end_offset: stop,
+                entry_type: kind.as_str().to_owned(),
+            });
+            pos = (stop - start) as usize;
+        }
+    }
+    Ok(result)
 }
 
 fn scan_v2_entries(
@@ -268,6 +413,7 @@ fn scan_v2_entries(
     file: &mut File,
     start: u64,
     limits: WalInspectionLimits,
+    options: WalOptions,
 ) -> Result<WalReport, WalInspectError> {
     let file_size = report.input.file_size;
     let mut position = start;
@@ -299,6 +445,8 @@ fn scan_v2_entries(
             report.summary.truncated_entries += 1;
             report.retain_entry(
                 WalEntryReport {
+                    table_name: None,
+                    chunk: None,
                     index,
                     offset: position,
                     payload_offset: None,
@@ -342,6 +490,8 @@ fn scan_v2_entries(
         let actual_length = frame.declared_length.min(available_payload);
         let actual_frame_end = declared_end.unwrap_or(file_size).min(file_size);
         let mut entry = WalEntryReport {
+            table_name: None,
+            chunk: None,
             index,
             offset: position,
             payload_offset: Some(payload_offset),
@@ -524,6 +674,36 @@ fn scan_v2_entries(
                     entry.payload_status = WalPayloadStatus::NotDecoded;
                     let mut special_valid = true;
                     match entry_type {
+                        WalType::Invalid | WalType::WalVersion => {
+                            special_valid = false;
+                            entry.payload_status = WalPayloadStatus::Invalid;
+                            entry.entry_type_reason = Some("unexpected_framed_type".to_owned());
+                        }
+                        WalType::UseTable => {
+                            match duckdb_format::wal::parse_use_table(&payload_prefix) {
+                                Ok((schema, table))
+                                    if frame.declared_length == payload_prefix.len() as u64 =>
+                                {
+                                    entry.payload_status = WalPayloadStatus::TableDecoded;
+                                    if options.show_names
+                                        && options.timeline
+                                        && trusted_prefix
+                                        && report.entries.len() < limits.max_report_entries
+                                    {
+                                        entry.table_name = Some(duckdb_report::wal::TableName {
+                                            schema: schema.to_owned(),
+                                            table: table.to_owned(),
+                                        });
+                                    }
+                                }
+                                _ => {
+                                    special_valid = false;
+                                    entry.payload_status = WalPayloadStatus::Invalid;
+                                    entry.entry_type_reason =
+                                        Some("unsupported_or_invalid_table_name".to_owned());
+                                }
+                            }
+                        }
                         WalType::WalFlush => {
                             if frame.declared_length == 5 && is_confirmed_wal_flush(&payload_prefix)
                             {
@@ -573,6 +753,19 @@ fn scan_v2_entries(
                         }
                     }
                     if special_valid {
+                        if options.timeline && trusted_prefix {
+                            entry.chunk = duckdb_format::wal::chunk_dimensions(&payload_prefix)
+                                .map(|(declared_rows, declared_columns)| {
+                                    duckdb_report::wal::ChunkDimensions {
+                                        declared_rows,
+                                        declared_columns,
+                                    }
+                                });
+                        }
+                        *report
+                            .operation_counts
+                            .entry(entry.entry_type.clone())
+                            .or_default() += 1;
                         report.summary.successfully_parsed_entries += 1;
                     } else {
                         report.status = WalStatus::Incomplete;
@@ -581,7 +774,7 @@ fn scan_v2_entries(
                         report.retain_unknown(Unknown {
                             code: "invalid_special_entry".to_owned(),
                             structure_path: format!("wal.entries[{index}]"),
-                            reason: "The WAL_FLUSH or Checkpoint object does not match the v2.0.0 serialization.".to_owned(),
+                            reason: "The framed type or special object is invalid or exceeds the supported decoding scope.".to_owned(),
                         });
                     }
                 }
@@ -616,7 +809,7 @@ fn finish_with_tail(
             code: "business_payloads_not_decoded".to_owned(),
             structure_path: "wal.entries[*].payload".to_owned(),
             reason: format!(
-                "{not_decoded} Entry payloads were intentionally not decoded; only their WALType envelope is reported."
+                "{not_decoded} Entry payloads were intentionally not decoded; only envelope and optional chunk metadata are examined."
             ),
         });
     }

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,7 @@ pub enum WalPayloadStatus {
     NotDecoded,
     EmptyFlush,
     CheckpointDecoded,
+    TableDecoded,
     Invalid,
     Unavailable,
 }
@@ -55,7 +57,23 @@ pub struct WalVersionHeaderReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableName {
+    pub schema: String,
+    pub table: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChunkDimensions {
+    pub declared_rows: u64,
+    pub declared_columns: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WalEntryReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_name: Option<TableName>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<ChunkDimensions>,
     pub index: u64,
     pub offset: u64,
     pub payload_offset: Option<u64>,
@@ -164,7 +182,45 @@ pub struct WalCoverage {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WalGroup {
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub first_entry: u64,
+    pub last_entry: u64,
+    pub status: GroupStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupStatus {
+    Flushed,
+    Unflushed,
+    Damaged,
+    Unverified,
+    Partial,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CandidateFrame {
+    pub offset: u64,
+    pub end_offset: u64,
+    pub entry_type: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResyncReport {
+    pub start_offset: u64,
+    pub window_end: u64,
+    pub limited: bool,
+    pub candidates: Vec<CandidateFrame>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WalReport {
+    #[serde(default)]
+    pub operation_counts: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeline: Option<Vec<WalGroup>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resync: Option<ResyncReport>,
     pub schema_version: String,
     pub tool_version: String,
     pub status: WalStatus,
@@ -208,6 +264,9 @@ impl WalReport {
             encrypted: None,
             version_header: None,
             entries: Vec::new(),
+            operation_counts: BTreeMap::new(),
+            timeline: None,
+            resync: None,
             summary: WalSummary::default(),
             first_unparsed_offset: None,
             first_checksum_mismatch_offset: None,
@@ -380,6 +439,58 @@ pub fn render_wal_text(report: &WalReport) -> String {
     );
     let _ = writeln!(output, "  Scan stop offset: {}", report.scan_stop_offset);
 
+    for (kind, count) in &report.operation_counts {
+        let _ = writeln!(output, "  {kind}: {count}");
+    }
+    if let Some(groups) = &report.timeline {
+        let _ = writeln!(
+            output,
+            "\nFlush timeline (not proof of commit, {} entries omitted)",
+            report.summary.entries_omitted
+        );
+        for (i, g) in groups.iter().enumerate() {
+            let _ = writeln!(
+                output,
+                "  {:04} [{}, {}) {:?}",
+                i + 1,
+                g.start_offset,
+                g.end_offset,
+                g.status
+            );
+            for e in report
+                .entries
+                .get(g.first_entry as usize..=g.last_entry as usize)
+                .unwrap_or_default()
+            {
+                let _ = write!(output, "    @{} {}", e.offset, e.entry_type);
+                if let Some(name) = &e.table_name {
+                    let _ = write!(output, " {:?}.{:?}", name.schema, name.table);
+                }
+                if let Some(chunk) = &e.chunk {
+                    let _ = write!(
+                        output,
+                        " declared_rows={} declared_columns={}",
+                        chunk.declared_rows, chunk.declared_columns
+                    );
+                }
+                let _ = writeln!(output);
+            }
+        }
+    }
+    if let Some(s) = &report.resync {
+        let _ = writeln!(
+            output,
+            "\nExperimental resync [{}, {}) limited={} (unverified candidates only)",
+            s.start_offset, s.window_end, s.limited
+        );
+        for c in &s.candidates {
+            let _ = writeln!(
+                output,
+                "  [{}, {}) {}",
+                c.offset, c.end_offset, c.entry_type
+            );
+        }
+    }
     let _ = writeln!(output, "\nEntries");
     if report.entries.is_empty() {
         let _ = writeln!(output, "  none");
