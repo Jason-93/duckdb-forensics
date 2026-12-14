@@ -1,5 +1,6 @@
 //! Checkpoint-only salvage. Native metadata establishes candidates, never readability.
-use crate::diagnose::diagnose_native;
+use crate::diagnose::{diagnose_layouts, diagnose_native};
+mod csv;
 use crate::oracle::{INIT_SQL, OracleLimits, execute, stream_sha256};
 use crate::recover::wal_path;
 use duckdb_report::diagnostic::{CatalogObject, Diagnostic};
@@ -147,6 +148,7 @@ fn plan(d: Diagnostic) -> SalvageReport {
         wal_present: d.wal.is_some(),
         catalog_status,
         mapping: d.mapping,
+        backend: None,
         engine_version: None,
         tables,
         findings: d.findings,
@@ -282,6 +284,14 @@ fn private_directory(path: &Path) -> io::Result<()> {
 }
 
 pub fn salvage(path: &Path, export: Option<(&Path, &Path)>) -> io::Result<SalvageReport> {
+    run(path, export.map(|(exe, out)| (Some(exe), out)))
+}
+
+pub fn salvage_native(path: &Path, out: &Path) -> io::Result<SalvageReport> {
+    run(path, Some((None, out)))
+}
+
+fn run(path: &Path, export: Option<(Option<&Path>, &Path)>) -> io::Result<SalvageReport> {
     if let Some((_, out)) = export {
         if out.try_exists()?
             || out == wal_path(path)
@@ -297,11 +307,31 @@ pub fn salvage(path: &Path, export: Option<(&Path, &Path)>) -> io::Result<Salvag
             return Err(io::Error::other("snapshot exceeds 16 GiB copy budget"));
         }
     }
-    let mut report = plan(diagnose_native(path).map_err(io::Error::other)?);
+    let mut layouts = crate::native::Layouts::new();
+    let diagnosis = if matches!(export, Some((None, _))) {
+        diagnose_layouts(path, &mut layouts)
+    } else {
+        diagnose_native(path)
+    }
+    .map_err(io::Error::other)?;
+    let alloc = diagnosis
+        .database
+        .selected_header
+        .as_ref()
+        .map(|h| h.block_alloc_size);
+    let mut report = plan(diagnosis);
     let Some((exe, out)) = export else {
         return Ok(report);
     };
-    let exe = exe.canonicalize()?;
+
+    report.backend = Some(
+        if exe.is_some() {
+            "duckdb_parquet"
+        } else {
+            "native_csv"
+        }
+        .into(),
+    );
     let parent = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -314,26 +344,9 @@ pub fn salvage(path: &Path, export: Option<(&Path, &Path)>) -> io::Result<Salvag
     }
     let staging = builder.tempdir_in(parent)?;
     let dir = staging.path();
-    fs::write(
-        dir.join("init.sql"),
-        format!(
-            "{INIT_SQL}SET memory_limit='512MB'; SET threads=2; SET max_temp_directory_size='256MB';"
-        ),
-    )?;
-    let mut session = Session {
-        exe: &exe,
-        dir,
-        attempts: 0,
-    };
-    if session.run("SELECT version();".into()).as_deref() != Ok("v2.0.0") {
-        return Err(io::Error::other(
-            "trusted DuckDB v2.0.0 CLI preflight failed",
-        ));
-    }
-    report.engine_version = Some("v2.0.0".into());
     let source_hash = report
         .input_sha256
-        .as_deref()
+        .clone()
         .ok_or_else(|| io::Error::other("no verified input hash"))?;
     let snapshot = dir.join("snapshot.duckdb");
     fs::copy(path, &snapshot)?;
@@ -342,33 +355,55 @@ pub fn salvage(path: &Path, export: Option<(&Path, &Path)>) -> io::Result<Salvag
             "snapshot hash differs from inspected database",
         ));
     }
-    for table in &mut report.tables {
-        let relation = format!("evidence.{}.{}", ident(&table.schema), ident(&table.name));
-        for range in &mut table.ranges {
-            let Some(candidate) = range.results.pop() else {
-                continue;
-            };
-            let first = session.export(
-                &relation,
-                &table.columns,
-                range.start,
-                range.end,
-                candidate.columns,
-            );
-            if first.status == State::Failed && first.columns.len() > 1 {
-                for i in first.columns {
-                    range.results.push(session.export(
-                        &relation,
-                        &table.columns,
-                        range.start,
-                        range.end,
-                        vec![i],
-                    ));
+    if let Some(exe) = exe {
+        let exe = exe.canonicalize()?;
+        fs::write(
+            dir.join("init.sql"),
+            format!(
+                "{INIT_SQL}SET memory_limit='512MB'; SET threads=2; SET max_temp_directory_size='256MB';"
+            ),
+        )?;
+        let mut session = Session {
+            exe: &exe,
+            dir,
+            attempts: 0,
+        };
+        if session.run("SELECT version();".into()).as_deref() != Ok("v2.0.0") {
+            return Err(io::Error::other(
+                "trusted DuckDB v2.0.0 CLI preflight failed",
+            ));
+        }
+        report.engine_version = Some("v2.0.0".into());
+        for table in &mut report.tables {
+            let relation = format!("evidence.{}.{}", ident(&table.schema), ident(&table.name));
+            for range in &mut table.ranges {
+                let Some(candidate) = range.results.pop() else {
+                    continue;
+                };
+                let first = session.export(
+                    &relation,
+                    &table.columns,
+                    range.start,
+                    range.end,
+                    candidate.columns,
+                );
+                if first.status == State::Failed && first.columns.len() > 1 {
+                    for i in first.columns {
+                        range.results.push(session.export(
+                            &relation,
+                            &table.columns,
+                            range.start,
+                            range.end,
+                            vec![i],
+                        ));
+                    }
+                } else {
+                    range.results.push(first);
                 }
-            } else {
-                range.results.push(first);
             }
         }
+    } else if let Some(alloc) = alloc {
+        csv::export(&snapshot, dir, alloc, layouts, &mut report)?;
     }
     for table in &mut report.tables {
         table.incomplete_rows = Some(table.incomplete_rows());
@@ -386,7 +421,11 @@ pub fn salvage(path: &Path, export: Option<(&Path, &Path)>) -> io::Result<Salvag
             .iter()
             .all(|t| t.skipped_reason.is_none() && t.incomplete_rows == Some(0))
     {
-        "verified_checkpoint"
+        if exe.is_some() {
+            "verified_checkpoint"
+        } else {
+            "decoded_checkpoint"
+        }
     } else {
         "partial"
     }

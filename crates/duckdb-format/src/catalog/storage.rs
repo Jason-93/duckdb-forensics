@@ -1,4 +1,4 @@
-//! Bounded storage-69 metadata subset. No row values or statistics are returned.
+//! Bounded storage-69 metadata subset. Constant values stay internal to explicit column decoding.
 use super::{Reader, Result, Stop};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +22,8 @@ pub struct DataSegment {
     pub validity: bool,
     pub stored_bytes: u64,
     pub offset: u64,
+    // Only available from column_layout. Never serialized in diagnostic reports.
+    pub constant: Option<i128>,
     pub compression: &'static str,
 }
 
@@ -81,18 +83,30 @@ impl Reader<'_> {
         }
         Err(Stop::InvalidEncoding)
     }
-    fn statistics(&mut self, ty: u8) -> Result<()> {
-        require(self.property(100)? <= 1)?;
-        require(self.property(101)? <= 1)?;
+    fn statistics(&mut self, ty: u8) -> Result<Option<i128>> {
+        let nulls = self.property(100)?;
+        let values = self.property(101)?;
+        require(nulls <= 1 && values <= 1)?;
+        let mut bounds = [None; 2];
         self.property(102)?;
         self.field(103)?;
         match ty {
             10..=15 | 28..=31 => {
-                for id in [200, 201] {
+                for (slot, id) in bounds.iter_mut().zip([200, 201]) {
                     self.field(id)?;
                     require(self.property(100)? == 1)?;
                     self.field(101)?;
+                    let begin = self.pos;
                     self.skip_scalar()?;
+                    let raw = &self.bytes[begin..self.pos];
+                    let mut n = 0i128;
+                    for (i, b) in raw.iter().enumerate() {
+                        n |= i128::from(b & 127) << (7 * i);
+                    }
+                    if ty < 28 && raw[raw.len() - 1] & 64 != 0 {
+                        n -= 1i128 << (7 * raw.len());
+                    }
+                    *slot = Some(n);
                     self.field(u16::MAX)?;
                 }
             }
@@ -107,7 +121,14 @@ impl Reader<'_> {
             0 => {}
             _ => return Err(Stop::UnsupportedShape),
         }
-        self.expect(&[255, 255, 255, 255])
+        self.expect(&[255, 255, 255, 255])?;
+        Ok(if ty == 0 && nulls != values {
+            Some(i128::from(values))
+        } else if values == 1 && bounds[0] == bounds[1] {
+            bounds[0]
+        } else {
+            None
+        })
     }
 
     fn data_pointers(&mut self, ty: u8, rows: u64) -> Result<Vec<DataSegment>> {
@@ -151,22 +172,25 @@ impl Reader<'_> {
             };
             require(constant == (codec == 2))?;
             self.field(104)?;
-            self.statistics(ty)?;
+            let value = self.statistics(ty)?;
             require(self.property(106)? == 1)?;
             let stored_bytes = self.number()?;
             self.field(u16::MAX)?;
             if !constant {
                 require(stored_bytes > 0)?;
-                segments.push(DataSegment {
-                    start,
-                    count,
-                    block_id,
-                    validity: ty == 0,
-                    stored_bytes,
-                    offset,
-                    compression,
-                });
+            } else {
+                block_id = crate::INVALID_BLOCK;
             }
+            segments.push(DataSegment {
+                start,
+                count,
+                block_id,
+                validity: ty == 0,
+                stored_bytes,
+                offset,
+                compression,
+                constant: if constant { value } else { None },
+            });
             start += count;
         }
         require(start == rows)?;
@@ -175,6 +199,17 @@ impl Reader<'_> {
 }
 
 pub fn column_segments(
+    bytes: &[u8],
+    ty: u8,
+    rows: u64,
+) -> std::result::Result<Vec<DataSegment>, Stop> {
+    let mut segments = column_layout(bytes, ty, rows)?;
+    segments.retain(|s| s.compression != "Constant");
+    Ok(segments)
+}
+
+/// Includes constant data and validity runs, which have no physical block.
+pub fn column_layout(
     bytes: &[u8],
     ty: u8,
     rows: u64,

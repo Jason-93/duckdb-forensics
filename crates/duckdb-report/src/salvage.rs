@@ -12,6 +12,8 @@ pub struct SalvageReport {
     pub wal_present: bool,
     pub catalog_status: String,
     pub mapping: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
     pub engine_version: Option<String>,
     pub tables: Vec<Table>,
     pub findings: Vec<Finding>,
@@ -53,6 +55,7 @@ pub struct Projection {
 pub enum State {
     Candidate,
     Verified,
+    Decoded,
     Failed,
     NotAttempted,
 }
@@ -78,7 +81,10 @@ impl Table {
         self.ranges
             .iter()
             .filter(|r| {
-                !r.excluded.is_empty() || r.results.iter().any(|p| p.status != State::Verified)
+                !r.excluded.is_empty()
+                    || r.results
+                        .iter()
+                        .any(|p| !matches!(p.status, State::Verified | State::Decoded))
             })
             .map(|r| r.end - r.start)
             .sum()
@@ -96,7 +102,10 @@ impl SalvageReport {
         if self.wal_present {
             out.push_str("Companion WAL excluded. Later inserts, updates and deletes are outside this snapshot.\n");
         }
-        out.push_str("Candidates require readback. Missing columns or rows do not establish permanent loss.\n");
+        if self.backend.as_deref() == Some("native_csv") {
+            out.push_str("Decoded CSV parts have no engine verification.\n");
+        }
+        out.push_str("Missing data does not establish permanent loss.\n");
         for t in &self.tables {
             let _ = writeln!(
                 out,
@@ -109,7 +118,7 @@ impl SalvageReport {
             if self.status != "plan" {
                 let _ = writeln!(
                     out,
-                    "  Rows without complete verified export: {}",
+                    "  Rows without complete export: {}",
                     t.incomplete_rows()
                 );
             }

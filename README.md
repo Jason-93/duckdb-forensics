@@ -42,6 +42,18 @@ The [manifest.json contract](schemas/salvage.schema.json) lists Parquet files an
 
 Exit 0 indicates a completed plan or verified checkpoint export. Partial exports exit 1 and retain verified parts. The global `--fail-on corruption` flag also yields 1 on corruption. Usage or operational errors exit 2. Treat outputs without a manifest as incomplete.
 
+### Native integer CSV export
+
+```sh
+duckdb-forensics salvage evidence.duckdb --native --output-dir ./rescued-csv
+```
+
+When a DuckDB scan hits a damaged block outside a requested interval, try this independent Rust reader on static evidence. It requires a fresh output directory and no executable. Protect the sensitive CSV files. The same checkpoint-only scope and 16 GiB snapshot limit apply. Supported signed and unsigned 8/16/32/64-bit integers include uncompressed, constant, a subset of RLE and arithmetic-progression BitPacking with constant or uncompressed validity. Check the manifest for skipped strings and unsupported encodings.
+
+Each file covers one column interval. Join by table, manifest column index and `__salvage_rowid`. Empty `value` fields represent SQL NULL. Missing parts have unknown values. Preserve large integers as text when importing into applications with limited precision. The `decoded` status indicates native decoding without independent engine verification. Complete coverage yields `decoded_checkpoint`, partial coverage yields `partial` and exit 1.
+
+Limits are 256 attempts, 4,096 data block reads, 16 million attempted cells and 1,048,576 rows per interval. Native mapping allows up to 16,384 data and validity segments including constants.
+
 ## Supported scope
 
 - Official DuckDB **v2.0.0** native single-file `.duckdb` databases.
@@ -88,7 +100,7 @@ Linux, macOS and Windows are built and tested by the CI matrix. A local run on o
 
 ## Non-goals
 
-The offline Rust parser does not support DuckDB v1.x main files, WAL v1/v3 framing, encrypted-content decoding, big-endian files, alternate block-header sizes, DuckLake, Parquet, MotherDuck, full Catalog deserialization, free-list payload decoding, full Row Group semantics, column decompression, business-data output, row recovery, WAL replay, automatic repair, checkpointing, truncation, or replacement database generation. Recovery plans are advisory only; only the separate experimental recover-test command can shorten a disposable WAL copy.
+The offline Rust parser does not support DuckDB v1.x main files, WAL v1/v3 framing, encrypted-content decoding, big-endian files, alternate block-header sizes, DuckLake, Parquet, MotherDuck, full Catalog deserialization, free-list payload decoding, full Row Group semantics, general-purpose column decompression, full row recovery, WAL replay, automatic repair, checkpointing, truncation, or replacement database generation. Recovery plans are advisory only; only the separate experimental recover-test command can shorten a disposable WAL copy.
 
 A passing report is not a claim that the database is healthy or that DuckDB can open it. See [FORMAT_NOTES.md](FORMAT_NOTES.md) for source-backed layout details and unchecked areas.
 

@@ -38,14 +38,18 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Plan checkpoint salvage or export verified Parquet parts from a copy
+    /// Plan checkpoint salvage or export from a copy as Parquet or native integer CSV
+    #[command(group=clap::ArgGroup::new("salvage_backend").args(["duckdb","native"]))]
     Salvage {
         db_path: PathBuf,
         /// Trusted DuckDB v2.0.0 executable for opt-in export
         #[arg(long, requires = "output_dir")]
         duckdb: Option<PathBuf>,
+        /// Decode supported integer segments in Rust without DuckDB
+        #[arg(long, requires = "output_dir", conflicts_with = "duckdb")]
+        native: bool,
         /// New private directory for the manifest and recovered data
-        #[arg(long, requires = "duckdb")]
+        #[arg(long, requires = "salvage_backend")]
         output_dir: Option<PathBuf>,
         #[arg(long,value_enum,default_value_t=OutputFormat::Text)]
         format: OutputFormat,
@@ -228,13 +232,21 @@ fn run(cli: Cli) -> Result<ExitCode, AppError> {
         Command::Salvage {
             db_path,
             duckdb,
+            native,
             output_dir,
             format,
         } => {
-            let report = duckdb_forensics::salvage::salvage(
-                &db_path,
-                duckdb.as_deref().zip(output_dir.as_deref()),
-            )
+            let report = if native {
+                duckdb_forensics::salvage::salvage_native(
+                    &db_path,
+                    output_dir.as_deref().expect("required by clap"),
+                )
+            } else {
+                duckdb_forensics::salvage::salvage(
+                    &db_path,
+                    duckdb.as_deref().zip(output_dir.as_deref()),
+                )
+            }
             .map_err(AppError::Salvage)?;
             let rendered = match format {
                 OutputFormat::Text => report.text(),

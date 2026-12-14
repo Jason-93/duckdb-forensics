@@ -14,11 +14,18 @@ pub fn diagnose_with_catalog(
     engine: Option<&Path>,
     include_catalog: bool,
 ) -> Result<Diagnostic, RecoverError> {
-    diagnose_inner(path, engine, include_catalog, false)
+    diagnose_inner(path, engine, include_catalog, false, None)
 }
 
 pub fn diagnose_native(path: &Path) -> Result<Diagnostic, RecoverError> {
-    diagnose_inner(path, None, true, true)
+    diagnose_inner(path, None, true, true, None)
+}
+
+pub(crate) fn diagnose_layouts(
+    path: &Path,
+    layouts: &mut crate::native::Layouts,
+) -> Result<Diagnostic, RecoverError> {
+    diagnose_inner(path, None, true, true, Some(layouts))
 }
 
 fn diagnose_inner(
@@ -26,9 +33,13 @@ fn diagnose_inner(
     engine: Option<&Path>,
     include_catalog: bool,
     native: bool,
+    layouts: Option<&mut crate::native::Layouts>,
 ) -> Result<Diagnostic, RecoverError> {
     let mut database = verify_path(path, true)?;
-    let mut native_map = crate::native::NativeMap::default();
+    let mut native_map = crate::native::NativeMap {
+        layouts: layouts.as_ref().map(|_| Default::default()),
+        ..Default::default()
+    };
     let catalog = if include_catalog {
         let result =
             crate::catalog::read_catalog(path, &database, native.then_some(&mut native_map))
@@ -113,6 +124,9 @@ fn diagnose_inner(
                     .unavailable
                     .push("Incomplete native checkpoint segment mapping".into());
             }
+        }
+        if let (Some(dst), Some(src)) = (layouts, native_map.layouts) {
+            *dst = src;
         }
         segments = native_map.segments;
         unknowns.extend(native_map.unknowns);

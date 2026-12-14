@@ -86,3 +86,37 @@ fn export_requires_both_flags_a_fresh_directory_and_a_supported_engine() {
     assert_eq!(fs::read_dir(out).unwrap().count(), 0);
     assert_eq!(fs::read(db).unwrap(), DB);
 }
+
+#[test]
+fn native_csv_needs_no_executable_and_reports_unsupported_strings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    let out = tmp.path().join("csv");
+    fs::write(&db, DB).unwrap();
+    for cmd in [
+        cli(&db).arg("--native"),
+        cli(&db)
+            .args(["--native", "--duckdb", BIN, "--output-dir"])
+            .arg(&out),
+    ] {
+        assert_eq!(cmd.output().unwrap().status.code(), Some(2));
+    }
+    let result = cli(&db)
+        .args(["--native", "--output-dir"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(v["backend"], "native_csv");
+    assert_eq!(v["status"], "partial");
+    let parts = &v["tables"][0]["ranges"][0]["results"];
+    assert_eq!(parts[0]["status"], "decoded");
+    assert_eq!(parts[1]["reason"], "unsupported_type");
+    assert_eq!(
+        fs::read_to_string(out.join("part-0001.csv")).unwrap(),
+        "__salvage_rowid,value\n0,1\n1,2\n"
+    );
+    assert_eq!(fs::read_dir(out).unwrap().count(), 2);
+    assert_eq!(fs::read(db).unwrap(), DB);
+}

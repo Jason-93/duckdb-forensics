@@ -28,7 +28,8 @@
       "enum": [
         "plan",
         "partial",
-        "verified_checkpoint"
+        "verified_checkpoint",
+        "decoded_checkpoint"
       ]
     },
     "scope": {
@@ -77,6 +78,12 @@
       "items": {
         "$ref": "report-common.schema.json#/$defs/unknown"
       }
+    },
+    "backend": {
+      "enum": [
+        "native_csv",
+        "duckdb_parquet"
+      ]
     }
   },
   "$defs": {
@@ -190,7 +197,8 @@
             "candidate",
             "verified",
             "failed",
-            "not_attempted"
+            "not_attempted",
+            "decoded"
           ]
         },
         "file": {
@@ -198,7 +206,7 @@
             "string",
             "null"
           ],
-          "pattern": "^part-[0-9]{4}[.]parquet$"
+          "pattern": "^part-[0-9]{4}[.](parquet|csv)$"
         },
         "sha256": {
           "type": [
@@ -217,7 +225,10 @@
       "if": {
         "properties": {
           "status": {
-            "const": "verified"
+            "enum": [
+              "verified",
+              "decoded"
+            ]
           }
         }
       },

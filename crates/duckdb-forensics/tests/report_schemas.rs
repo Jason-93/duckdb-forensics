@@ -77,6 +77,10 @@ fn all_normal_reports_validate_against_their_schema() {
 
     let salvage = duckdb_forensics::salvage::salvage(&database, None).unwrap();
     assert_valid("salvage", &serde_json::to_value(salvage).unwrap());
+    let native =
+        duckdb_forensics::salvage::salvage_native(&database, &directory.path().join("native"))
+            .unwrap();
+    assert_valid("salvage", &serde_json::to_value(native).unwrap());
     let inspection = inspect_path(&database, false).expect("inspection");
     let inspection_json = serde_json::to_value(&inspection).expect("inspection JSON");
     assert_valid("inspection-report", &inspection_json);

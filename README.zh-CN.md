@@ -44,6 +44,18 @@ duckdb-forensics salvage evidence.duckdb --duckdb /path/to/duckdb --output-dir .
 
 计划或完整检查点导出成功返回 0。部分导出返回 1，仍可使用清单中已验证的分片。`--fail-on corruption` 检出损坏也返回 1。参数或操作错误返回 2，缺少清单的输出应视为未完成。
 
+### 跳过坏块，原生导出整数列
+
+```sh
+duckdb-forensics salvage evidence.duckdb --native --output-dir ./rescued-csv
+```
+
+当 DuckDB 扫描整组数据遇到坏块时，可独立尝试此模式。它从主库副本直接读取健康区间，无需安装 DuckDB。输出目录必须是新路径，包含敏感数据。仅处理检查点，不包含 WAL 变化。支持 8、16、32、64 位有符号和无符号整数，覆盖未压缩、常量、部分 RLE 和等差序列型 BitPacking，以及常量或未压缩的有效性位图。遇到其他编码、字符串和未知布局时请查阅清单的失败或跳过原因。
+
+每个 CSV 对应一列的一个区间。按 `manifest.json` 中的表、列编号和 `__salvage_rowid` 对齐，`value` 空字段表示数据库中的 NULL。缺失的分片代表未知值，请勿自动填成 NULL。大整数建议按文本导入，避免精度损失。状态 `decoded` 表示已完成原生解码，未经过引擎回读。全部覆盖时为 `decoded_checkpoint`，部分覆盖时为 `partial`，退出码为 1。
+
+每次最多尝试 256 个分片，读取 4,096 次物理块，尝试解码 1,600 万个单元格，每个区间最多 1,048,576 行。原生映射最多保留 16,384 个数据段和有效性段，含常量段。
+
 ## 支持范围与验证状态
 
 | 能力 | 状态 | 验证方式与边界 |
@@ -59,7 +71,7 @@ CI 配置会在 Linux、macOS 和 Windows 上构建并运行测试。某个平�
 
 ### 明确不支持的功能
 
-离线 Rust 解析器不解析 DuckDB v1.x 主文件、WAL v1/v3、加密内容、完整 Catalog、free-list 业务内容、完整 Row Group 语义或列压缩数据，也不输出表数据、执行行级恢复、重放 WAL、触发 checkpoint、截断文件或生成替代数据库。DuckLake、Parquet 和 MotherDuck 同样不在支持范围内。
+离线 Rust 解析器不解析 DuckDB v1.x 主文件、WAL v1/v3、加密内容、完整 Catalog、free-list 业务内容、完整 Row Group 语义或任意压缩格式。只有显式使用 `salvage --native` 时，Rust 才导出支持的整数数据。原生模式不会重放 WAL、触发 checkpoint、截断文件或生成替代数据库。DuckLake、Parquet 和 MotherDuck 同样不在支持范围内。
 
 **检查通过只表示已覆盖的项目未发现问题，不代表数据库一定健康，也不代表 DuckDB 一定能打开它。** 格式依据和未覆盖范围见 [FORMAT_NOTES.md](FORMAT_NOTES.md)。
 

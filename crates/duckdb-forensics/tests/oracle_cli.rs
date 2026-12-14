@@ -668,4 +668,63 @@ fn salvage_real_damaged_column_keeps_intact_ids() {
         ),
         "100000"
     );
+
+    let native = tmp.path().join("native");
+    let report = duckdb_forensics::salvage::salvage_native(&db, &native).unwrap();
+    assert_eq!(report.status, "partial");
+    let table = &report.tables[0];
+    assert_eq!(table.incomplete_rows, Some(first.count));
+    assert_eq!(table.ranges[0].excluded, vec![0]);
+    for range in &table.ranges {
+        for part in &range.results {
+            let name = part.file.as_ref().unwrap();
+            assert_eq!(part.sha256.as_ref().unwrap(), &sha256(&native.join(name)));
+            let expr = if part.columns == [0] {
+                "hash(__salvage_rowid)"
+            } else {
+                "__salvage_rowid"
+            };
+            let sql = format!(
+                "SELECT count(*),count(distinct __salvage_rowid),min(__salvage_rowid),max(__salvage_rowid),countif(value IS DISTINCT FROM {expr}) FROM read_csv('{name}',columns={{'__salvage_rowid':'BIGINT','value':'UBIGINT'}},header=true)"
+            );
+            let n = range.end - range.start;
+            assert_eq!(
+                salvage_sql(&exe, &native, ":memory:", &sql),
+                format!("{n},{n},{},{},0", range.start, range.end - 1)
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires DUCKDB_V2_0_0"]
+fn native_integer_values_match_duckdb_with_nulls_and_extremes() {
+    let exe = fs::canonicalize(std::env::var_os("DUCKDB_V2_0_0").unwrap()).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("db.duckdb");
+    salvage_sql(
+        &exe,
+        tmp.path(),
+        "db.duckdb",
+        "SET threads=1; CREATE TABLE t AS SELECT -42::INT a, 18446744073709551615::UBIGINT b, null::INTEGER c, (i*3-12)::INTEGER d, (i//1000)::INT e, (case when i%3>0 then hash(i) end)::UBIGINT f, -2::SMALLINT g, 80::TINYINT h FROM range(10000) t(i); CHECKPOINT;",
+    );
+    let before = sha256(&db);
+    let report = duckdb_forensics::salvage::salvage_native(&db, &tmp.path().join("parts")).unwrap();
+    assert_eq!(report.status, "decoded_checkpoint", "{report:?}");
+    assert_eq!(sha256(&db), before);
+    let t = &report.tables[0];
+    assert_eq!(t.incomplete_rows, Some(0));
+    assert_eq!(t.ranges[0].results.len(), 8);
+    for part in &t.ranges[0].results {
+        let file = part.file.as_ref().unwrap();
+        let col = &t.columns[part.columns[0]];
+        let sql = format!(
+            "SELECT count(*),countif(value IS DISTINCT FROM {col}::VARCHAR) FROM read_csv('parts/{file}',all_varchar=true) JOIN t ON __salvage_rowid::BIGINT=t.rowid"
+        );
+        assert_eq!(
+            salvage_sql(&exe, tmp.path(), "db.duckdb", &sql),
+            "10000,0",
+            "{col}"
+        );
+    }
 }
