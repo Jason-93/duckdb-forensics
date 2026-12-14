@@ -30,6 +30,8 @@ proptest! {
     #[test]
     fn wal_parsers_do_not_panic_on_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
         let _ = duckdb_format::catalog::parse_catalog(&bytes);
+        let _ = duckdb_format::catalog::storage::row_groups(&bytes,&[13,25],10);
+        let _ = duckdb_format::catalog::storage::column_segments(&bytes,13,10);
         let _ = duckdb_format::wal::parse_use_table(&bytes);
         let _ = duckdb_format::wal::chunk_dimensions(&bytes);
         let version = catch_unwind(AssertUnwindSafe(|| parse_wal_version_header(&bytes)));

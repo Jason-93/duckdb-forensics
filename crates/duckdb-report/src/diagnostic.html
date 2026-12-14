@@ -13,4 +13,10 @@ article,p{font-size:14px;color:#49616d}strong{display:block;font-size:23px;color
 progress,.strip{width:100%;accent-color:#0b8172}.strip{display:flex;gap:1px;overflow:hidden;border-radius:5px}
 span{height:30px;min-width:1px;background:#9babba}.Flushed{background:#138679}.Damaged{background:#db5037}
 summary{cursor:pointer}pre{padding:22px}details{break-inside:avoid}
+.grid{overflow:auto;max-height:480px;border:1px solid #dce4e8;border-radius:10px;background:white}
+table{border-spacing:0;width:100%;text-align:left;font:13px/1.5 ui-monospace,monospace;font-variant-numeric:tabular-nums}
+th,td{padding:11px 13px;white-space:nowrap;border-bottom:1px solid #e4eaee}
+th{position:sticky;top:0;background:#213b48;color:white;font:600 13px system-ui,sans-serif}
+.warning{background:#fff0e8;color:#993d1b}.warning td:first-child{font-weight:bold}
+@media print{.grid{overflow:visible;max-height:none}th,td{white-space:normal;overflow-wrap:anywhere;padding:4px}}
 </style></head><body><main><header>DUCKDB FORENSICS / OFFLINE</header><h1>Database diagnostics</h1>

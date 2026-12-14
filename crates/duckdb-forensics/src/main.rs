@@ -58,6 +58,12 @@ enum Command {
             help = "Read simple checkpoint schemas and tables offline, including object names"
         )]
         catalog: bool,
+        #[arg(
+            long,
+            conflicts_with = "map_blocks",
+            help = "Map supported checkpoint columns to blocks offline. Includes --catalog and exposes object names"
+        )]
+        native_blocks: bool,
     },
     #[command(about = "Inspect DuckDB v2.0.0 main-file headers and basic block geometry")]
     Inspect {
@@ -211,12 +217,17 @@ fn run(cli: Cli) -> Result<ExitCode, AppError> {
             output,
             map_blocks,
             catalog,
+            native_blocks,
         } => {
-            let report = duckdb_forensics::diagnose::diagnose_with_catalog(
-                &db_path,
-                map_blocks.as_deref(),
-                catalog,
-            )
+            let report = if native_blocks {
+                duckdb_forensics::diagnose::diagnose_native(&db_path)
+            } else {
+                duckdb_forensics::diagnose::diagnose_with_catalog(
+                    &db_path,
+                    map_blocks.as_deref(),
+                    catalog,
+                )
+            }
             .map_err(AppError::Recover)?;
             let rendered = match format {
                 DiagnosticFormat::Text => report.text(),

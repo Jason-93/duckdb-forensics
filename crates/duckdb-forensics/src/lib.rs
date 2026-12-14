@@ -3,6 +3,7 @@
 mod catalog;
 pub mod diagnose;
 pub mod inspect;
+mod native;
 pub mod oracle;
 pub mod output;
 pub mod recover;

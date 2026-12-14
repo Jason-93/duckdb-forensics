@@ -443,3 +443,93 @@ fn native_catalog_is_opt_in_and_requires_valid_metadata() {
     assert_eq!(partial["objects"].as_array().unwrap().len(), 1);
     assert_eq!(partial["stop_offset"], 12339);
 }
+
+#[test]
+fn native_mapping_locates_shared_damage_without_engine_or_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = NORMAL.to_vec();
+    bytes[BLOCK_START as usize + ALLOC + 90] ^= 1;
+    let path = fixture(&dir, "shared.duckdb", &bytes);
+    let output = Command::new(binary())
+        .arg("diagnose")
+        .arg(&path)
+        .args([
+            "--native-blocks",
+            "--format",
+            "json",
+            "--fail-on",
+            "corruption",
+        ])
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["mapping"], "native_checkpoint");
+    let segments = report["segments"].as_array().unwrap();
+    assert_eq!(segments.len(), 2);
+    for (i, s) in segments.iter().enumerate() {
+        assert_eq!(s["block_id"], 1);
+        assert_eq!(s["column_name"], ["id", "label"][i]);
+        assert_eq!(s["file_offset"], 274440 + i * 8);
+        assert_eq!(s["block_offset"], i * 8);
+        assert_eq!(s["row_group_start"], 0);
+        assert_eq!(s["issue_observed"], true);
+    }
+    assert!(!String::from_utf8(output.stdout).unwrap().contains("alpha"));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    let conflict = Command::new(binary())
+        .arg("diagnose")
+        .arg(path)
+        .args(["--native-blocks", "--map-blocks", "absent"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+}
+
+#[test]
+fn malformed_storage_with_repaired_checksum_never_publishes_half_a_table() {
+    use duckdb_forensics::diagnose::diagnose_native;
+    let dir = tempfile::tempdir().unwrap();
+    // Second column: block beyond EOF, row count mismatch, unsupported codec.
+    // Then an invalid column sub-block offset and an inflated group count.
+    for (at, value) in [(16507, 2), (16502, 3), (16515, 99), (16952, 1), (16922, 3)] {
+        let mut bytes = NORMAL.to_vec();
+        bytes[at] = value;
+        repair_block_checksum(&mut bytes, 0);
+        let path = fixture(&dir, "bad.duckdb", &bytes);
+        let report = diagnose_native(&path).unwrap();
+        assert_eq!(report.mapping, "native_partial", "offset {at}");
+        assert!(report.segments.is_empty());
+        assert_eq!(report.catalog.unwrap().status, "decoded");
+        assert!(
+            report
+                .unknowns
+                .iter()
+                .any(|u| u.code.starts_with("native_"))
+        );
+    }
+    let mut bytes = NORMAL.to_vec();
+    bytes[16507] ^= 1;
+    let report = diagnose_native(&fixture(&dir, "checksum.duckdb", &bytes)).unwrap();
+    assert_eq!(report.mapping, "unavailable");
+    assert!(report.segments.is_empty());
+}
+
+#[test]
+fn native_html_marks_shared_damage_and_escapes_identifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = NORMAL.to_vec();
+    data[12304 + 141..12304 + 146].copy_from_slice(b"<img>");
+    repair_block_checksum(&mut data, 0);
+    data.truncate(BLOCK_START as usize + ALLOC);
+    let path = fixture(&dir, "short.duckdb", &data);
+    let diagnosis = duckdb_forensics::diagnose::diagnose_native(&path).unwrap();
+    assert_eq!(diagnosis.segments.len(), 2);
+    assert!(diagnosis.segments.iter().all(|s| s.issue_observed));
+    let html = diagnosis.html();
+    assert!(html.contains("2 of 2 mapped segments"));
+    assert!(html.contains("&lt;img&gt;"));
+    assert!(!html.contains("<img>"));
+}

@@ -1,5 +1,7 @@
 //! Strict subset of the storage-69 checkpoint catalog. BinarySerializer fields
 //! have no general skip length, so a new shape ends the verified prefix.
+pub mod storage;
+
 #[derive(Debug, PartialEq)]
 pub struct Column<'a> {
     pub name: &'a str,
@@ -14,6 +16,7 @@ pub enum Object<'a> {
         name: &'a str,
         columns: Vec<Column<'a>>,
         declared_rows: u64,
+        storage: storage::Pointer,
     },
 }
 
@@ -132,9 +135,12 @@ impl<'a> Reader<'a> {
             columns.push(Column { name, type_id });
         }
         self.expect(&[255, 255, 255, 255, 101, 0, 100, 0])?;
-        self.number()?; // Table metadata pointer, deliberately not followed.
+        let page = self.number()?;
         self.field(101)?;
-        self.number()?;
+        let storage = storage::Pointer {
+            page,
+            offset: self.number()?,
+        };
         self.expect(&[255, 255, 102, 0])?;
         let declared_rows = self.number()?;
         self.expect(&[103, 0, 0, 104, 0, 0, 105, 0])?;
@@ -145,6 +151,7 @@ impl<'a> Reader<'a> {
             name,
             columns,
             declared_rows,
+            storage,
         })
     }
 }

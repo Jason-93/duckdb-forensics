@@ -213,6 +213,9 @@ fn diagnosis_and_experiment_contracts_are_serializable() {
     let db = dir.path().join("test.duckdb");
     fs::write(&db, NORMAL_DB).unwrap();
     fs::write(dir.path().join("test.duckdb.wal"), NORMAL_WAL).unwrap();
+    let native = duckdb_forensics::diagnose::diagnose_native(&db).unwrap();
+    assert_eq!(native.segments.len(), 2);
+    assert_valid("diagnostic", &serde_json::to_value(&native).unwrap());
     let mut diagnostic =
         duckdb_forensics::diagnose::diagnose_with_catalog(&db, None, true).unwrap();
     assert_eq!(diagnostic.catalog.as_ref().unwrap().status, "decoded");

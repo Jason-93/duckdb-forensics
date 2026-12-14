@@ -9,6 +9,16 @@ pub struct Segment {
     pub column_name: String,
     pub row_group_id: u64,
     pub block_id: u64,
+    #[serde(default)]
+    pub validity: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stored_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_group_start: Option<u64>,
     pub start: u64,
     pub count: u64,
     pub compression: String,
@@ -92,6 +102,10 @@ impl Diagnostic {
     }
 
     pub fn text(&self) -> String {
+        self.details(true)
+    }
+
+    fn details(&self, include_segments: bool) -> String {
         let mut out = String::from("DuckDB diagnostic report\n");
         let db = &self.database;
         let _ = writeln!(
@@ -175,10 +189,19 @@ impl Diagnostic {
             }
         }
         let _ = writeln!(out, "Block mapping: {}", self.mapping);
-        for s in &self.segments {
+        for s in self.segments.iter().filter(|_| include_segments) {
+            if let (Some(file), Some(base)) = (s.file_offset, s.row_group_start) {
+                let _ = writeln!(
+                    out,
+                    "  File offset {file}   {} bytes   checkpoint rows [{}, {})",
+                    offset(s.stored_bytes),
+                    base + s.start,
+                    base + s.start + s.count
+                );
+            }
             let _ = writeln!(
                 out,
-                "Block {} (+{:?})  {:?}.{:?}.{:?}  row group {}  start {}  count {}  {}  issue_observed={}",
+                "Block {} (+{:?})  {:?}.{:?}.{:?}  row group {}  start {}  count {}  {}{}  issue_observed={}",
                 s.block_id,
                 s.additional_block_ids,
                 s.schema_name,
@@ -188,6 +211,7 @@ impl Diagnostic {
                 s.start,
                 s.count,
                 s.compression,
+                if s.validity { " (validity)" } else { "" },
                 s.issue_observed
             );
         }
@@ -248,8 +272,44 @@ impl Diagnostic {
             }
             html.push_str("</div><p>Teal · flushed &nbsp; Coral · damaged &nbsp; Grey · other groups. First 256 groups shown.</p>");
         }
+        if !self.segments.is_empty() {
+            let mut segments = self.segments.iter().collect::<Vec<_>>();
+            segments.sort_by_key(|s| (!s.issue_observed, s.block_id, s.block_offset));
+            let flagged = segments.iter().filter(|s| s.issue_observed).count();
+            let _ = write!(
+                html,
+                "<h2>Checkpoint segments</h2><p>{flagged} of {} mapped segments reference a block with a reported issue. Shared blocks can affect multiple columns. Row ranges exclude the upper bound.</p>",
+                segments.len()
+            );
+            if self.mapping == "native_partial" || self.mapping == "segment_limit" {
+                html.push_str("<p class='warning'>Partial mapping. See inspection details for omitted coverage.</p>");
+            }
+            html.push_str("<div class='grid'><table><thead><tr><th>Block</th><th>Column</th><th>Group</th><th>Rows in group</th><th>File offset</th><th>Bytes</th><th>Encoding</th></tr></thead><tbody>");
+            for s in segments {
+                let name = format!("{:?}.{:?}.{:?}", s.schema_name, s.table_name, s.column_name);
+                let (class, mark) = if s.issue_observed {
+                    ("warning", " · issue")
+                } else {
+                    ("", "")
+                };
+                let _ = write!(
+                    html,
+                    "<tr class='{class}'><td>{}{mark}</td><td>{}{}</td><td>{}</td><td>[{}, {})</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    s.block_id,
+                    escape(&name),
+                    if s.validity { " (validity)" } else { "" },
+                    s.row_group_id,
+                    s.start,
+                    s.start.saturating_add(s.count),
+                    offset(s.file_offset),
+                    offset(s.stored_bytes),
+                    escape(&s.compression)
+                );
+            }
+            html.push_str("</tbody></table></div>");
+        }
         html.push_str("<h2>Inspection details</h2><pre>");
-        html.push_str(&escape(&self.text()));
+        html.push_str(&escape(&self.details(false)));
         html.push_str("</pre><details><summary>Coverage and unchecked areas</summary><ul>");
         for item in db
             .coverage

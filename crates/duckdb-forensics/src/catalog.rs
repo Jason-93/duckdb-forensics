@@ -15,7 +15,11 @@ const MAX_BLOCK_READS: usize = 64;
 
 /// Return bytes only from the verified catalog chain. Recheck the exact buffer
 /// being parsed even when the verify pass has already scanned the physical block.
-pub fn read_catalog(path: &Path, db: &VerifyReport) -> io::Result<CatalogReport> {
+pub fn read_catalog(
+    path: &Path,
+    db: &VerifyReport,
+    mut native: Option<&mut crate::native::NativeMap>,
+) -> io::Result<CatalogReport> {
     let unavailable = || CatalogReport::empty("unavailable");
     let Some(header) = &db.selected_header else {
         return Ok(unavailable());
@@ -90,10 +94,14 @@ pub fn read_catalog(path: &Path, db: &VerifyReport) -> io::Result<CatalogReport>
     });
     report.declared_objects = catalog.declared_objects;
     report.stop_offset = catalog.stop.and_then(|(pos, _)| physical(pos));
+    let mut pages = crate::native::Pages::new(&mut file, header);
     for (pos, object) in catalog.objects {
         let Some(offset) = physical(pos) else {
             return Ok(unavailable());
         };
+        if let Some(mapping) = native.as_deref_mut() {
+            mapping.add(&mut pages, report.objects.len(), &object);
+        }
         report.objects.push(match object {
             Object::Schema(name) => CatalogObject::Schema {
                 offset,
@@ -104,6 +112,7 @@ pub fn read_catalog(path: &Path, db: &VerifyReport) -> io::Result<CatalogReport>
                 name,
                 columns,
                 declared_rows,
+                ..
             } => CatalogObject::Table {
                 offset,
                 schema: schema.into(),

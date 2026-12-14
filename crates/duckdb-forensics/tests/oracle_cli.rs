@@ -440,3 +440,88 @@ fn real_storage_targets_and_multiblock_catalog() {
         assert_eq!(&bytes[offset..offset + 2], &[99, 0]);
     }
 }
+
+#[test]
+#[ignore = "requires DUCKDB_V2_0_0"]
+fn real_native_physical_segments_match_engine() {
+    use duckdb_forensics::diagnose::{diagnose, diagnose_native};
+    use duckdb_report::diagnostic::Segment;
+    let exe = fs::canonicalize(std::env::var_os("DUCKDB_V2_0_0").unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("segments.duckdb");
+    let projections = (0..90)
+        .map(|i| format!("i::INTEGER c{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql=format!("SET threads=1;
+        CREATE TABLE groups_data AS SELECT (i%4)::INT a, ('abc'||(i%7))::VARCHAR b FROM range(130000) t(i);
+        CREATE TABLE wide_data AS SELECT hash(i)::UBIGINT h FROM range(100000) t(i);
+        CREATE TABLE nullable_data AS SELECT CASE WHEN i%2=0 THEN i::INT END a FROM range(10000) t(i);
+        CREATE TABLE runs AS SELECT (i//100)::INT a FROM range(10000) t(i);
+        CREATE TABLE constants AS SELECT 1::INT a FROM range(8);
+        CREATE TABLE empty_table(id INTEGER);
+        CREATE TABLE many_columns AS SELECT {projections} FROM range(1000) t(i);
+        CHECKPOINT;");
+    let sql = sql.as_str();
+    let output = Command::new(&exe)
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .args([
+            "-no-agent",
+            "-init",
+            "/dev/null",
+            "-batch",
+            "-bail",
+            "segments.duckdb",
+            sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let before = sha256(&path);
+    let native = diagnose_native(&path).unwrap();
+    let engine = diagnose(&path, Some(&exe)).unwrap();
+    assert_eq!(native.mapping, "native_checkpoint", "{:?}", native.unknowns);
+    assert_eq!(engine.mapping, "checkpoint_only");
+    assert!(
+        native
+            .segments
+            .iter()
+            .any(|s| s.row_group_start == Some(122880))
+    );
+    assert!(native.segments.iter().any(|s| s.validity));
+    assert!(native.segments.iter().any(|s| s.start > 0));
+    assert!(
+        native
+            .segments
+            .iter()
+            .all(|s| s.table_name != "constants" && s.table_name != "empty_table")
+    );
+    let signature = |segments: &[Segment]| {
+        let mut result = segments
+            .iter()
+            .map(|s| {
+                (
+                    s.schema_name.clone(),
+                    s.table_name.clone(),
+                    s.column_name.clone(),
+                    s.row_group_id,
+                    s.start,
+                    s.count,
+                    s.block_id,
+                    s.block_offset,
+                    s.compression.clone(),
+                    s.validity,
+                )
+            })
+            .collect::<Vec<_>>();
+        result.sort();
+        result
+    };
+    assert_eq!(signature(&native.segments), signature(&engine.segments));
+    assert_eq!(before, sha256(&path));
+}

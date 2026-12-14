@@ -14,14 +14,28 @@ pub fn diagnose_with_catalog(
     engine: Option<&Path>,
     include_catalog: bool,
 ) -> Result<Diagnostic, RecoverError> {
+    diagnose_inner(path, engine, include_catalog, false)
+}
+
+pub fn diagnose_native(path: &Path) -> Result<Diagnostic, RecoverError> {
+    diagnose_inner(path, None, true, true)
+}
+
+fn diagnose_inner(
+    path: &Path,
+    engine: Option<&Path>,
+    include_catalog: bool,
+    native: bool,
+) -> Result<Diagnostic, RecoverError> {
     let mut database = verify_path(path, true)?;
+    let mut native_map = crate::native::NativeMap::default();
     let catalog = if include_catalog {
-        let result = crate::catalog::read_catalog(path, &database).map_err(|source| {
-            RecoverError::Inventory {
-                path: path.to_owned(),
-                source,
-            }
-        })?;
+        let result =
+            crate::catalog::read_catalog(path, &database, native.then_some(&mut native_map))
+                .map_err(|source| RecoverError::Inventory {
+                    path: path.to_owned(),
+                    source,
+                })?;
         database
             .coverage
             .not_checked
@@ -74,6 +88,35 @@ pub fn diagnose_with_catalog(
     });
     let mut segments = vec![];
     let mut mapping = "not_requested";
+    if native {
+        mapping = match catalog.as_ref().map(|c| c.status.as_str()) {
+            Some("unavailable" | "absent") | None => "unavailable",
+            Some("decoded") if native_map.unknowns.is_empty() => "native_checkpoint",
+            _ => "native_partial",
+        };
+        if mapping == "native_checkpoint" || mapping == "native_partial" {
+            database.coverage.checked.push(format!(
+                "{} mapped physical checkpoint segments",
+                native_map.segments.len()
+            ));
+            database
+                .coverage
+                .not_checked
+                .retain(|s| s != "row groups, compression, and business data semantics");
+            database
+                .coverage
+                .not_checked
+                .push("Row values, decompression and logical consistency".into());
+            if mapping == "native_partial" {
+                database
+                    .coverage
+                    .unavailable
+                    .push("Incomplete native checkpoint segment mapping".into());
+            }
+        }
+        segments = native_map.segments;
+        unknowns.extend(native_map.unknowns);
+    }
     if let Some(exe) = engine {
         mapping = "unavailable";
         if database.input.file_size <= 16 * 1024 * 1024 * 1024 && database.input.sha256.is_some() {
@@ -110,21 +153,30 @@ pub fn diagnose_with_catalog(
                         "checkpoint_only"
                     };
                     segments.truncate(256);
-                    for segment in &mut segments {
-                        segment.issue_observed = database
-                            .blocks
-                            .issues
-                            .iter()
-                            .filter_map(|i| i.block_id)
-                            .any(|id| {
-                                id == segment.block_id || segment.additional_block_ids.contains(&id)
-                            });
-                    }
                 }
             }
         } else {
             mapping = "copy_limit";
         }
+    }
+    // The verifier retains only the first missing block as an example.
+    // Every mapped reference beyond the complete physical range is affected.
+    let missing_from = database.selected_header.as_ref().map(|header| {
+        database
+            .input
+            .file_size
+            .saturating_sub(duckdb_format::BLOCK_START)
+            / header.block_alloc_size
+    });
+    for segment in &mut segments {
+        segment.issue_observed = missing_from.is_some_and(|first| {
+            segment.block_id >= first || segment.additional_block_ids.iter().any(|id| *id >= first)
+        }) || database
+            .blocks
+            .issues
+            .iter()
+            .filter_map(|issue| issue.block_id)
+            .any(|id| id == segment.block_id || segment.additional_block_ids.contains(&id));
     }
     Ok(Diagnostic {
         catalog,

@@ -62,7 +62,9 @@
         "checkpoint_only",
         "unavailable",
         "output_limit",
-        "segment_limit"
+        "segment_limit",
+        "native_checkpoint",
+        "native_partial"
       ]
     },
     "segments": {
@@ -115,6 +117,21 @@
           },
           "issue_observed": {
             "type": "boolean"
+          },
+          "block_offset": {
+            "$ref": "report-common.schema.json#/$defs/offset"
+          },
+          "file_offset": {
+            "$ref": "report-common.schema.json#/$defs/offset"
+          },
+          "row_group_start": {
+            "$ref": "report-common.schema.json#/$defs/offset"
+          },
+          "validity": {
+            "type": "boolean"
+          },
+          "stored_bytes": {
+            "$ref": "report-common.schema.json#/$defs/offset"
           }
         }
       }
