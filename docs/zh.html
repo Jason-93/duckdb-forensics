@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>从损坏的 DuckDB 文件中抢救数据 · duckdb-forensics</title><meta name="description" content="用 Rust 命令行工具定位坏块，追踪 WAL 变更，在隔离副本上重建可读数据。">
+<link rel="canonical" href="https://jason-93.github.io/duckdb-forensics/zh.html"><meta property="og:title" content="从损坏的 DuckDB 文件中抢救数据">
+<meta property="og:image" content="https://jason-93.github.io/duckdb-forensics/assets/social.png"><meta property="og:description" content="用 Rust 命令行工具定位坏块，追踪 WAL 变更，在隔离副本上重建可读数据。">
+<link rel="icon" href="assets/mark.svg"><link rel="stylesheet" href="assets/style.css"></head>
+<body><header><a class="brand" href="zh.html"><img width="40" height="40" src="assets/mark.svg" alt="">duckdb-forensics</a>
+<nav><a href="case-zh.html">恢复案例</a><a href="https://github.com/Jason-93/duckdb-forensics">GitHub ↗</a><a href="index.html">English</a></nav></header>
+<main><section class="hero"><div><div class="tag">Rust &nbsp; / &nbsp; MIT &nbsp; / &nbsp; DuckDB v2.0.0</div>
+<h1>定位损坏区间，<br>抢救可读数据。</h1><p>用 Rust 命令行工具定位坏块，追踪 WAL 变更，在隔离副本上重建可读数据。</p>
+<div class="actions"><a class="primary" href="demo/report.html">查看交互报告 ↗</a><a href="https://github.com/Jason-93/duckdb-forensics/releases/latest">下载 ↓</a></div></div><figure class="panel"><div class="split" style="border:0;padding:0"><span class="tag">恢复报告 · 合成样本</span><span>main.data</span></div>
+<strong>83.62%</strong><p>已恢复 167,233 / 200,000 个选定单元格</p>
+<div class="bars" aria-hidden="true"><span>id</span><div></div><span>h</span><div><i></i></div></div>
+<div class="split"><span>id &nbsp; 100,000 / 100,000</span><span>h &nbsp; 67,233 / 100,000</span></div></figure></section>
+<section><h2>同一个坏块，两列数据的不同结果</h2>
+<p>一次单比特翻转导致 32,767 个哈希值无法读取。全部 ID 得以保留。了解如何验证其余哈希值，以及为什么重建后仍标记为部分恢复。</p>
+<div class="actions"><a href="case-zh.html">复现实验 →</a><a href="demo/manifest.json">manifest.json</a></div></section>
+<section class="steps"><div><b>01</b><h3>只读检查</h3><p>无需启动引擎，将校验异常映射到支持的检查点列。</p></div><div><b>02</b><h3>追踪变更</h3><p>检查 WAL v2 的连续性，查看可信 Flush 前缀中受支持的变更。</p></div><div><b>03</b><h3>重建数据</h3><p>导出回读验证的 Parquet 和原生解码的 CSV。使用重建库前请核对缺失区间。</p></div></section>
+<section><h2>从静止副本开始</h2><p>下载命令行工具，在本地运行。演示使用合成数据，无需上传数据库。请妥善保管报告。</p>
+<pre>duckdb-forensics diagnose evidence.duckdb --native-blocks
+duckdb-forensics wal evidence.duckdb.wal --timeline</pre><a href="https://github.com/Jason-93/duckdb-forensics/blob/main/README.zh-CN.md">阅读使用指南 →</a></section></main>
+<footer><span>独立开源项目，采用 MIT 许可，与 DuckDB 官方无隶属关系。</span><a href="https://github.com/Jason-93/duckdb-forensics/issues">反馈问题 ↗</a></footer></body></html>

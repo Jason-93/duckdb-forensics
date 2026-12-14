@@ -1,0 +1,157 @@
+{
+  "schema_version": "1",
+  "tool_version": "0.6.1",
+  "status": "partial",
+  "scope": "checkpoint_only",
+  "input_sha256": "4501df4044f8ce74c69273126b0387ac8397433b467c23cf0f1d61b1966376b0",
+  "wal_present": false,
+  "catalog_status": "decoded",
+  "mapping": "native_checkpoint",
+  "backend": "auto",
+  "engine_version": "v2.0.0",
+  "tables": [
+    {
+      "schema": "main",
+      "name": "data",
+      "declared_rows": 100000,
+      "incomplete_rows": 32767,
+      "columns": [
+        "h",
+        "id"
+      ],
+      "skipped_reason": null,
+      "ranges": [
+        {
+          "group": 0,
+          "start": 0,
+          "end": 32767,
+          "affected_blocks": [
+            1
+          ],
+          "excluded": [
+            0
+          ],
+          "results": [
+            {
+              "columns": [
+                1
+              ],
+              "status": "verified",
+              "file": "part-0001.parquet",
+              "sha256": "45008f6909d35088e46b4d3c2302a139645b12f9ce5d419cdfa78eb8ceeae9e5",
+              "reason": null
+            }
+          ],
+          "missing": [
+            0
+          ]
+        },
+        {
+          "group": 0,
+          "start": 32767,
+          "end": 100000,
+          "affected_blocks": [],
+          "excluded": [],
+          "results": [
+            {
+              "columns": [
+                1
+              ],
+              "status": "verified",
+              "file": "part-0004.parquet",
+              "sha256": "18122f7120723411837e7bf521b7b6c91ac0f16ed56932666d3f2feb7c11c5a1",
+              "reason": null
+            },
+            {
+              "columns": [
+                0
+              ],
+              "status": "decoded",
+              "file": "part-0001.csv",
+              "sha256": "b3d819440cc7ea058e0ac17e893e36225ac2bd4075058fa17328e0ec52a70436",
+              "reason": null,
+              "engine_failure": "copy_failed"
+            }
+          ],
+          "missing": []
+        }
+      ],
+      "coverage": {
+        "total": {
+          "cells": 200000,
+          "verified": 100000,
+          "decoded": 67233,
+          "missing": 32767,
+          "resumed_parts": 0,
+          "recovered_percent": 83.62
+        },
+        "columns": {
+          "0": {
+            "cells": 100000,
+            "verified": 0,
+            "decoded": 67233,
+            "missing": 32767,
+            "resumed_parts": 0,
+            "recovered_percent": 67.23
+          },
+          "1": {
+            "cells": 100000,
+            "verified": 100000,
+            "decoded": 0,
+            "missing": 0,
+            "resumed_parts": 0,
+            "recovered_percent": 100.0
+          }
+        }
+      }
+    }
+  ],
+  "coverage": {
+    "cells": 200000,
+    "verified": 100000,
+    "decoded": 67233,
+    "missing": 32767,
+    "resumed_parts": 0,
+    "recovered_percent": 83.62
+  },
+  "rebuilt": {
+    "file": "recovered.duckdb",
+    "sha256": "9431de96da4a001d03460a160383718b470d868784ab90ca83edab6d585b177e",
+    "row_count": 100000
+  },
+  "findings": [
+    {
+      "code": "checksum_mismatch",
+      "category": "corruption",
+      "severity": "error",
+      "message": "A complete block's stored checksum differs from its computed checksum; other blocks remain independently checkable.",
+      "location": {
+        "file_offset": 274432,
+        "structure_path": "blocks"
+      },
+      "evidence": [
+        {
+          "name": "block_id",
+          "value": 1,
+          "file_offset": null,
+          "structure_path": null
+        },
+        {
+          "name": "expected_length",
+          "value": 262144,
+          "file_offset": null,
+          "structure_path": null
+        },
+        {
+          "name": "actual_length",
+          "value": 262144,
+          "file_offset": null,
+          "structure_path": null
+        }
+      ],
+      "remediation_hint": "Preserve the original evidence; this verifier does not rewrite blocks or checksums.",
+      "confidence": "high"
+    }
+  ],
+  "unknowns": []
+}

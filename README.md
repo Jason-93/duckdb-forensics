@@ -1,12 +1,30 @@
-# duckdb-forensics
+# <img src="docs/assets/mark.svg" width="42" alt=""> duckdb-forensics
 
 **English** | [简体中文](README.zh-CN.md)
 
-A read-only, offline crash-site inspector for DuckDB database and WAL files. It examines DuckDB v2.0.0 headers, block geometry/checksums, metadata chains, and unencrypted WAL v2 frames without replay. It can also produce advisory recovery plans and compare Rust analysis with an explicitly supplied official DuckDB v2.0.0 executable on temporary copies. Reports provide offset-backed observations, findings, explicitly separated inferences, and coverage in text or JSON.
+**Inspect damaged DuckDB files, trace WAL changes and recover readable data.**
 
-The parser is implemented in Rust without `duckdb-rs`, DuckDB C++, or `unsafe` code. It never opens the evidence through DuckDB.
+An independent MIT-licensed Rust CLI. Inspect files offline without DuckDB. Engine-assisted recovery runs on isolated copies with a separately supplied DuckDB v2.0.0 CLI. Keep your originals offline and your reports private.
 
-## 0.6.0 recovery workflow
+**[Download](https://github.com/Jason-93/duckdb-forensics/releases/latest)** · [Website](https://jason-93.github.io/duckdb-forensics/) · [Interactive report](https://jason-93.github.io/duckdb-forensics/demo/report.html) · [Reproduce the experiment](https://jason-93.github.io/duckdb-forensics/case.html) · [Contribute](https://github.com/Jason-93/duckdb-forensics/blob/main/CONTRIBUTING.md)
+
+![Selected output from the synthetic recovery experiment](docs/assets/demo.gif)
+
+**One controlled experiment.** After a one-bit change in a hash column, the rebuild contained all 100,000 IDs and 67,233 complete rows. The remaining 32,767 hashes were marked missing. The 83.62% cell coverage is specific to this sample.
+
+## Try it on synthetic data
+
+From a source checkout with Rust and Python 3, choose a new output directory. The script generates its own inputs, checks both input hashes and reopens the rebuilt database.
+
+```sh
+cargo build --release --locked
+python3 scripts/recovery_demo.py --tool target/release/duckdb-forensics \
+  --duckdb /path/to/duckdb --output target/demo
+```
+
+Open `target/demo/result/report.html` and compare it with `manifest.json`.
+
+## recovery workflow
 
 Work on static evidence in isolation. Supply a trusted DuckDB v2.0.0 CLI separately. Keep the cache, reports and exports private.
 

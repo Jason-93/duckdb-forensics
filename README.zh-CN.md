@@ -1,14 +1,30 @@
-# duckdb-forensics
+# <img src="docs/assets/mark.svg" width="42" alt=""> duckdb-forensics
 
 [English](README.md) | **简体中文**
 
-`duckdb-forensics` 用于离线检查 DuckDB 数据库和 WAL 文件，适合分析崩溃或写入中断后的现场。它只读取原始文件，不通过 DuckDB 打开它们，不会自动修复原件。显式启用抢救功能后，可从主库副本导出经过回读验证的数据。
+**定位 DuckDB 坏块、追踪 WAL 变更，抢救仍可读取的数据。**
 
-目前可检查 DuckDB v2.0.0 的文件头、Block 布局与校验和、Meta Block 链，以及未加密 WAL v2 的帧结构。报告提供文本和 JSON 格式，统一诊断还支持离线 HTML，诊断可追溯到具体文件偏移，并区分直接观察、推断和无法确认的部分。
+独立开源的 Rust 命令行工具，采用 MIT 许可。离线检查无需安装 DuckDB。引擎辅助恢复使用隔离副本，需另行提供可信的 DuckDB v2.0.0 CLI。请保留静止原件并保护报告隐私。
 
-解析器使用 Rust 编写，不依赖 `duckdb-rs`、DuckDB C++ 或 `unsafe` 代码。
+**[下载](https://github.com/Jason-93/duckdb-forensics/releases/latest)** · [项目主页](https://jason-93.github.io/duckdb-forensics/zh.html) · [交互报告](https://jason-93.github.io/duckdb-forensics/demo/report.html) · [复现实验](https://jason-93.github.io/duckdb-forensics/case-zh.html) · [参与贡献](https://github.com/Jason-93/duckdb-forensics/blob/main/CONTRIBUTING.md)
 
-## 0.6.0 数据恢复流程
+![合成数据恢复实验终端输出节选](docs/assets/demo.gif)
+
+**一次受控实验**中，哈希列发生单比特翻转。重建库保留了全部 100,000 个 ID，其中 67,233 行完整，32,767 个哈希值标记为缺失。83.62% 的单元格覆盖率仅适用于该样本。
+
+## 用合成数据试运行
+
+在源码根目录执行，需要 Rust 和 Python 3。输出目录必须是新路径。脚本自行生成输入，复核原件与损坏副本的哈希，并重新打开重建库验证。
+
+```sh
+cargo build --release --locked
+python3 scripts/recovery_demo.py --tool target/release/duckdb-forensics \
+  --duckdb /path/to/duckdb --output target/demo
+```
+
+打开 `target/demo/result/report.html` 并对照 `manifest.json`。
+
+## 数据恢复流程
 
 请在隔离环境中使用静止的证据副本，另行提供可信的 DuckDB v2.0.0 CLI。缓存、报告和导出文件可能包含敏感业务数据。
 

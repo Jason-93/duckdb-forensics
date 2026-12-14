@@ -1,3 +1,9 @@
+# 0.6.1
+
+- Add a reproducible 100,000-row recovery experiment with input hashes, missing-range checks and independent queries after reopening.
+- Publish English and Chinese guides, a synthetic interactive report and a terminal walkthrough.
+- Include the demo script in release archives. The recovery engine and report formats are unchanged.
+
 # 0.6.0
 
 This release brings the 0.3–0.6 development milestones together.

@@ -49,3 +49,5 @@ jobs:
           echo "188a36fe8883ef52e69165a0cbb6031ef679c8e6c448a1ce22951964149b7f96  $RUNNER_TEMP/duckdb.tar.gz" | shasum -a 256 -c -
           tar -xzf "$RUNNER_TEMP/duckdb.tar.gz" -C "$RUNNER_TEMP" duckdb
           DUCKDB_V2_0_0="$RUNNER_TEMP/duckdb" cargo test --locked --test oracle_cli -- --ignored
+          cargo build --locked -p duckdb-forensics
+          python3 scripts/recovery_demo.py --tool target/debug/duckdb-forensics --duckdb "$RUNNER_TEMP/duckdb" --output "$RUNNER_TEMP/recovery-demo"

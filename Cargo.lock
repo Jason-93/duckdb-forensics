@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "duckdb-forensics"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "clap",
  "duckdb-format",
@@ -338,14 +338,14 @@ dependencies = [
 
 [[package]]
 name = "duckdb-format"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "duckdb-report"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",

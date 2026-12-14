@@ -22,6 +22,8 @@ def main():
         package.write(binary, f"{name}/{binary.name}")
         for file in ["LICENSE", "README.md", "README.zh-CN.md", "FORMAT_NOTES.md", "CHANGELOG.md"]:
             package.write(root / file, f"{name}/{file}")
+        for file in ["CONTRIBUTING.md", "scripts/recovery_demo.py", "docs/assets/mark.svg", "docs/assets/demo.gif"]:
+            package.write(root / file, f"{name}/{file}")
         for schema in sorted((root / "schemas").glob("*.schema.json")):
             package.write(schema, f"{name}/schemas/{schema.name}")
     digest = hashlib.sha256(path.read_bytes()).hexdigest()

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Recover readable data from damaged DuckDB files · duckdb-forensics</title><meta name="description" content="Inspect checksums, trace WAL changes and rebuild readable data on isolated copies. Open-source CLI written in Rust.">
+<link rel="canonical" href="https://jason-93.github.io/duckdb-forensics/index.html"><meta property="og:title" content="Recover readable data from damaged DuckDB files">
+<meta property="og:image" content="https://jason-93.github.io/duckdb-forensics/assets/social.png"><meta property="og:description" content="Inspect checksums, trace WAL changes and rebuild readable data on isolated copies. Open-source CLI written in Rust.">
+<link rel="icon" href="assets/mark.svg"><link rel="stylesheet" href="assets/style.css"></head>
+<body><header><a class="brand" href="index.html"><img width="40" height="40" src="assets/mark.svg" alt="">duckdb-forensics</a>
+<nav><a href="case.html">Case study</a><a href="https://github.com/Jason-93/duckdb-forensics">GitHub ↗</a><a href="zh.html">简体中文</a></nav></header>
+<main><section class="hero"><div><div class="tag">Rust &nbsp; / &nbsp; MIT &nbsp; / &nbsp; DuckDB v2.0.0</div>
+<h1>Find the damage.<br>Recover the data.</h1><p>Inspect checksums, trace WAL changes and rebuild readable data on isolated copies. Open-source CLI written in Rust.</p>
+<div class="actions"><a class="primary" href="demo/report.html">Explore report ↗</a><a href="https://github.com/Jason-93/duckdb-forensics/releases/latest">Download ↓</a></div></div><figure class="panel"><div class="split" style="border:0;padding:0"><span class="tag">Recovery · synthetic case</span><span>main.data</span></div>
+<strong>83.62%</strong><p>167,233 of 200,000 selected cells recovered</p>
+<div class="bars" aria-hidden="true"><span>id</span><div></div><span>h</span><div><i></i></div></div>
+<div class="split"><span>id &nbsp; 100,000 / 100,000</span><span>h &nbsp; 67,233 / 100,000</span></div></figure></section>
+<section><h2>One bad block, two very different columns</h2>
+<p>A single bit flip left 32,767 hashes unavailable. Every ID survived. See how we verified the remaining hashes and why the rebuild still says partial.</p>
+<div class="actions"><a href="case.html">Reproduce the experiment →</a><a href="demo/manifest.json">manifest.json</a></div></section>
+<section class="steps"><div><b>01</b><h3>Inspect</h3><p>Map checksum failures to supported checkpoint columns. No engine required.</p></div><div><b>02</b><h3>Trace</h3><p>Check WAL v2 continuity. Inspect supported changes up to a trusted Flush.</p></div><div><b>03</b><h3>Rebuild</h3><p>Export verified Parquet and native CSV. Check missing ranges before using a data-only rebuild.</p></div></section>
+<section><h2>Start with a static copy</h2><p>Download the CLI and run locally. The demo uses synthetic data. No database upload is needed. Keep reports private.</p>
+<pre>duckdb-forensics diagnose evidence.duckdb --native-blocks
+duckdb-forensics wal evidence.duckdb.wal --timeline</pre><a href="https://github.com/Jason-93/duckdb-forensics/blob/main/README.md">Read the guide →</a></section></main>
+<footer><span>Independent MIT-licensed project. Unaffiliated with DuckDB.</span><a href="https://github.com/Jason-93/duckdb-forensics/issues">Report an issue ↗</a></footer></body></html>

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>恢复了 10 万行，有多少行是完整的？ · duckdb-forensics</title><meta name="description" content="用 Rust 命令行工具定位坏块，追踪 WAL 变更，在隔离副本上重建可读数据。">
+<link rel="canonical" href="https://jason-93.github.io/duckdb-forensics/case-zh.html"><meta property="og:title" content="恢复了 10 万行，有多少行是完整的？">
+<meta property="og:image" content="https://jason-93.github.io/duckdb-forensics/assets/social.png"><meta property="og:description" content="用 Rust 命令行工具定位坏块，追踪 WAL 变更，在隔离副本上重建可读数据。">
+<link rel="icon" href="assets/mark.svg"><link rel="stylesheet" href="assets/style.css"></head>
+<body><header><a class="brand" href="zh.html"><img width="40" height="40" src="assets/mark.svg" alt="">duckdb-forensics</a>
+<nav><a href="case-zh.html">恢复案例</a><a href="https://github.com/Jason-93/duckdb-forensics">GitHub ↗</a><a href="case.html">English</a></nav></header>
+<main><article><div class="tag">Case 01 &nbsp; / &nbsp; DuckDB v2.0.0 &nbsp; / &nbsp; Rust</div>
+<h1>恢复了 10 万行，有多少行是完整的？</h1>
+<p>数据库能打开，行数也完全正确，仍可能缺少数万个值。我们在合成 DuckDB 文件中翻转了一个比特。重建后的库里有全部 100,000 个 ID，只有 67,233 行保留了两列数据。</p>
+<figure class="panel"><div class="split" style="border:0;padding:0"><span class="tag">恢复报告 · 合成样本</span><span>main.data</span></div>
+<strong>83.62%</strong><p>已恢复 167,233 / 200,000 个选定单元格</p>
+<div class="bars" aria-hidden="true"><span>id</span><div></div><span>h</span><div><i></i></div></div>
+<div class="split"><span>id &nbsp; 100,000 / 100,000</span><span>h &nbsp; 67,233 / 100,000</span></div></figure>
+<h2>用可以独立验证的数据做实验</h2>
+<p>我们有意选择两种存储特性不同的列。递增 ID 容易压缩，哈希值则分散在多个块中。利用两列的确定关系，可以按 ID 逐个核验读出的值。实验全程没有用计算值回填缺失数据。</p>
+<pre>SET threads=1;
+CREATE TABLE data AS
+SELECT hash(i)::UBIGINT h, i::INTEGER id
+FROM range(100000) t(i);
+CHECKPOINT;</pre>
+<p>脚本调用 diagnose --native-blocks，从 h 列找到第一个数据段，排除有效性位图。本次运行中，它位于块 1，起始字节偏移为 274440。脚本复制文件，只翻转副本中数据段首字节的最低位。每次都重新查找位置，避免假定块号固定。</p>
+<h2>一个比特为何影响 32,767 个值</h2>
+<p>校验和覆盖整个块。校验失败可以定位到块，无法单独找出其中被改动的字节。恢复计划因此排除了行号区间 [0, 32767) 内的 h 列。两个区间的 id 仍能导出为 Parquet，并通过引擎回读验证。</p>
+<p>只查询后面的行也可能读到坏块。本次引擎未能导出剩余的 h 值，自动恢复转由 Rust 直接解码支持的健康段并写入 CSV。清单将这 67,233 个原生解码值与 100,000 个引擎回读验证值分开记录。被排除的值仍可能存在于磁盘上。</p>
+<img src="assets/demo.gif" alt="部分恢复的终端输出节选">
+<h2>单独统计缺失值</h2>
+<pre>SELECT count(*), count(DISTINCT id), count(h),
+       countif(h != hash(id::BIGINT)),
+       countif(id != __salvage_rowid)
+FROM data;
+-- 100000, 100000, 67233, 0, 0</pre>
+<p>SQL 中与 NULL 比较的结果是未知。只看不匹配数量为零，会漏掉所有缺失哈希。脚本还验证了 NULL 所在的精确区间。重建时按快照行号对齐，只有 ID 的行也会保留。实际业务列可能本来就有 NULL，需对照清单的 ranges[].missing。所有列均缺失的行会被跳过。</p>
+<p>本次单元格覆盖率为 (100,000 + 67,233) / 200,000，四舍五入得到 83.62%。这个样本目录可读，只涉及检查点，没有 WAL。目录损坏、未知压缩方式或不同块布局都会影响结果。重建库只保留数据，不包含约束、索引和视图。</p>
+<h2>在本地复现</h2>
+<p>在仓库根目录执行以下命令。需要 Python 3、Rust 和可信的 DuckDB v2.0.0 可执行文件。请选择新目录，脚本会自行创建测试库。部分恢复的退出码为 1，脚本会检查该状态后重新打开数据库验证。</p>
+<pre>cargo build --release --locked
+python3 scripts/recovery_demo.py \
+  --tool target/release/duckdb-forensics \
+  --duckdb /path/to/duckdb --output target/demo</pre>
+<div class="actions"><a class="primary" href="demo/report.html">查看交互报告 ↗</a><a href="demo/manifest.json">manifest.json</a><a href="https://github.com/Jason-93/duckdb-forensics/blob/main/scripts/recovery_demo.py">脚本源码</a></div></article></main>
+<footer><span>独立开源项目，采用 MIT 许可，与 DuckDB 官方无隶属关系。</span><a href="https://github.com/Jason-93/duckdb-forensics/issues">反馈问题 ↗</a></footer></body></html>

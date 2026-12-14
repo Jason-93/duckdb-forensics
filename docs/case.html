@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>100,000 rows survived. How many were complete? · duckdb-forensics</title><meta name="description" content="Inspect checksums, trace WAL changes and rebuild readable data on isolated copies. Open-source CLI written in Rust.">
+<link rel="canonical" href="https://jason-93.github.io/duckdb-forensics/case.html"><meta property="og:title" content="100,000 rows survived. How many were complete?">
+<meta property="og:image" content="https://jason-93.github.io/duckdb-forensics/assets/social.png"><meta property="og:description" content="Inspect checksums, trace WAL changes and rebuild readable data on isolated copies. Open-source CLI written in Rust.">
+<link rel="icon" href="assets/mark.svg"><link rel="stylesheet" href="assets/style.css"></head>
+<body><header><a class="brand" href="index.html"><img width="40" height="40" src="assets/mark.svg" alt="">duckdb-forensics</a>
+<nav><a href="case.html">Case study</a><a href="https://github.com/Jason-93/duckdb-forensics">GitHub ↗</a><a href="case-zh.html">简体中文</a></nav></header>
+<main><article><div class="tag">Case 01 &nbsp; / &nbsp; DuckDB v2.0.0 &nbsp; / &nbsp; Rust</div>
+<h1>100,000 rows survived. How many were complete?</h1>
+<p>A database can reopen and return the expected row count while thousands of values are missing. We tested this by flipping a single bit in a synthetic DuckDB file. All 100,000 IDs survived, but only 67,233 rows retained both values.</p>
+<figure class="panel"><div class="split" style="border:0;padding:0"><span class="tag">Recovery · synthetic case</span><span>main.data</span></div>
+<strong>83.62%</strong><p>167,233 of 200,000 selected cells recovered</p>
+<div class="bars" aria-hidden="true"><span>id</span><div></div><span>h</span><div><i></i></div></div>
+<div class="split"><span>id &nbsp; 100,000 / 100,000</span><span>h &nbsp; 67,233 / 100,000</span></div></figure>
+<h2>Build a table we can check independently</h2>
+<p>We deliberately chose two columns with different storage characteristics. Sequential IDs compress well. Hashes occupy multiple blocks. The hash function lets us check every surviving value against its ID. We never use it to fill gaps.</p>
+<pre>SET threads=1;
+CREATE TABLE data AS
+SELECT hash(i)::UBIGINT h, i::INTEGER id
+FROM range(100000) t(i);
+CHECKPOINT;</pre>
+<p>The script asks diagnose --native-blocks for the first non-validity segment of h. In this run the segment started at byte 274440 in block 1. The script copies the file and flips the low bit of the first segment byte in the copy. Looking up the offset avoids assuming block positions across runs.</p>
+<h2>Why one bit costs 32,767 values</h2>
+<p>The checksum covers a block. A mismatch identifies a suspect block without locating the changed byte inside it. The recovery plan excludes h for row IDs [0, 32767). The tool still exports id for both ranges and verifies those Parquet parts by reading them back.</p>
+<p>Even a query restricted to later rows can touch a damaged block. Here the engine failed to export the remaining h values. Automatic recovery decoded supported healthy segments directly into CSV. The manifest distinguishes these 67,233 decoded cells from the 100,000 engine-verified cells. The excluded values may still exist on disk.</p>
+<img src="assets/demo.gif" alt="Selected terminal output from the partial rebuild">
+<h2>Count missing values explicitly</h2>
+<pre>SELECT count(*), count(DISTINCT id), count(h),
+       countif(h != hash(id::BIGINT)),
+       countif(id != __salvage_rowid)
+FROM data;
+-- 100000, 100000, 67233, 0, 0</pre>
+<p>A SQL comparison with NULL is unknown. Zero mismatches alone would miss every absent hash. The script checks the exact NULL interval too. The rebuild joins on snapshot row IDs, so a surviving ID keeps its row even if h is absent. In a real database, compare ranges[].missing in the manifest with original nullable columns. Fully missing rows are omitted.</p>
+<p>Coverage is (100,000 + 67,233) / 200,000 = 83.62% rounded. This is one checkpoint with a readable catalog and no WAL. A damaged catalog, unsupported compression or a different block layout can change the outcome. The data-only rebuild omits constraints, indexes and views.</p>
+<h2>Run it locally</h2>
+<p>From the repository root, use Python 3, Rust and a trusted DuckDB v2.0.0 executable. Choose a new output directory. The demo creates its own test database. Partial salvage exits with code 1, which the script expects before running the checks.</p>
+<pre>cargo build --release --locked
+python3 scripts/recovery_demo.py \
+  --tool target/release/duckdb-forensics \
+  --duckdb /path/to/duckdb --output target/demo</pre>
+<div class="actions"><a class="primary" href="demo/report.html">Explore report ↗</a><a href="demo/manifest.json">manifest.json</a><a href="https://github.com/Jason-93/duckdb-forensics/blob/main/scripts/recovery_demo.py">Source</a></div></article></main>
+<footer><span>Independent MIT-licensed project. Unaffiliated with DuckDB.</span><a href="https://github.com/Jason-93/duckdb-forensics/issues">Report an issue ↗</a></footer></body></html>
