@@ -42,17 +42,29 @@ The [manifest.json contract](schemas/salvage.schema.json) lists Parquet files an
 
 Exit 0 indicates a completed plan or verified checkpoint export. Partial exports exit 1 and retain verified parts. The global `--fail-on corruption` flag also yields 1 on corruption. Usage or operational errors exit 2. Treat outputs without a manifest as incomplete.
 
-### Native integer CSV export
+### Include committed WAL changes
+
+```sh
+duckdb-forensics salvage evidence.duckdb --include-wal --duckdb /path/to/duckdb --output-dir ./replayed
+```
+
+This requires a matching database identifier and checkpoint iteration, a complete WAL v2 scan and a trusted final Flush ending exactly at EOF. Failure stops the operation without truncation or automatic fallback. Use a trusted v2.0.0 CLI in isolation. Allow space for both inputs (up to 16 GiB each), a rebuilt database and the exports.
+
+DuckDB opens a read-only copy of the pair and copies the visible state after replay into a fresh database. The tool remaps that snapshot and exports Parquet. Insert, update and delete effects are reflected in the snapshot. Row IDs apply only within this new snapshot. The manifest records WAL and rebuilt database hashes and the Flush end offset under `replay`. Status `verified_replay` refers to export readback from the rebuilt snapshot. If materialization fails, try checkpoint salvage separately. This option conflicts with `--native`.
+
+### Native integer and string export with row reconstruction
 
 ```sh
 duckdb-forensics salvage evidence.duckdb --native --output-dir ./rescued-csv
 ```
 
-When a DuckDB scan hits a damaged block outside a requested interval, try this independent Rust reader on static evidence. It requires a fresh output directory and no executable. Protect the sensitive CSV files. The same checkpoint-only scope and 16 GiB snapshot limit apply. Supported signed and unsigned 8/16/32/64-bit integers include uncompressed, constant, a subset of RLE and arithmetic-progression BitPacking with constant or uncompressed validity. Check the manifest for skipped strings and unsupported encodings.
+When a DuckDB scan hits a damaged block outside a requested interval, try this independent Rust reader on static evidence. It requires a fresh output directory and no executable. Protect the sensitive CSV files. The same checkpoint-only scope and 16 GiB snapshot limit apply. Supported signed and unsigned 8/16/32/64-bit integers include uncompressed, constant, a subset of RLE and BitPacking modes 3, 4 and 5. VARCHAR includes inline uncompressed strings and selected DICT_FSST layouts with raw or compressed dictionaries. Check the manifest for unsupported layouts, external overflow strings and validity errors.
 
 Each file covers one column interval. Join by table, manifest column index and `__salvage_rowid`. Empty `value` fields represent SQL NULL. Missing parts have unknown values. Preserve large integers as text when importing into applications with limited precision. The `decoded` status indicates native decoding without independent engine verification. Complete coverage yields `decoded_checkpoint`, partial coverage yields `partial` and exit 1.
 
-Limits are 256 attempts, 4,096 data block reads, 16 million attempted cells and 1,048,576 rows per interval. Native mapping allows up to 16,384 data and validity segments including constants.
+Tables with decoded cells also produce `rows-*.jsonl`. Each record carries a row ID and a map keyed by column index. In `{"rowid":7,"values":{"0":42,"2":null}}`, column 1 is unavailable and column 2 is SQL NULL. Rows without any recovered columns are omitted. Check `ranges[].missing` in the manifest. CSV quotes empty strings and leaves NULL unquoted. Import untrusted text literally to avoid spreadsheet formula evaluation.
+
+Native exports allow up to 64 MiB of decoded text and two million assembled cells per interval. Limits are 256 attempts, 4,096 data block reads, 16 million attempted cells and 1,048,576 rows per interval. Native mapping allows up to 16,384 data and validity segments including constants.
 
 ## Supported scope
 

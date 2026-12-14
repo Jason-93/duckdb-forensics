@@ -344,7 +344,41 @@ fn real_crash_wal_matches_checkpoint_and_preserves_transaction_boundaries() {
     );
 
     let bytes = fs::read(&path).unwrap();
+    let db = dir.path().join("test.duckdb");
+    let main_hash = sha256(&db);
+    let results = TempDir::new().unwrap();
+    let out = results.path().join("replay");
+    let replay = Command::new(binary())
+        .arg("salvage")
+        .arg(&db)
+        .args(["--include-wal", "--duckdb"])
+        .arg(&executable)
+        .arg("--output-dir")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    let v: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(v["status"], "verified_replay");
+    assert_eq!(v["replay"]["wal_sha256"], sha256(&path));
+    assert_eq!(v["replay"]["flush_end"], bytes.len());
+    assert_eq!(v["input_sha256"], main_hash);
+    assert_eq!(
+        salvage_sql(
+            &executable,
+            &out,
+            ":memory:",
+            "SELECT i FROM 'part-0001.parquet'"
+        ),
+        "3"
+    );
+    assert_eq!(sha256(&db), main_hash);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
     fs::write(&path, &bytes[..second as usize + 8]).unwrap();
+    let blocked = results.path().join("damaged");
+    assert!(duckdb_forensics::salvage::salvage_wal(&db, &executable, &blocked).is_err());
+    assert!(!blocked.exists());
     let damaged = duckdb_forensics::recover_plan_path(dir.path()).unwrap();
     assert_eq!(damaged.candidate_actions.len(), 1);
     assert_eq!(damaged.candidate_actions[0].target_offset, second);
@@ -675,6 +709,14 @@ fn salvage_real_damaged_column_keeps_intact_ids() {
     let table = &report.tables[0];
     assert_eq!(table.incomplete_rows, Some(first.count));
     assert_eq!(table.ranges[0].excluded, vec![0]);
+    assert_eq!(table.ranges[0].missing, Some(vec![0]));
+    let rows = table.rows.as_ref().unwrap();
+    assert_eq!(rows.row_count, 100000);
+    assert_eq!(sha256(&native.join(&rows.file)), rows.sha256);
+    let content = fs::read_to_string(native.join(&rows.file)).unwrap();
+    let first_row: serde_json::Value =
+        serde_json::from_str(content.lines().next().unwrap()).unwrap();
+    assert_eq!(first_row, serde_json::json!({"rowid":0,"values":{"1":0}}));
     for range in &table.ranges {
         for part in &range.results {
             let name = part.file.as_ref().unwrap();
@@ -726,5 +768,77 @@ fn native_integer_values_match_duckdb_with_nulls_and_extremes() {
             "10000,0",
             "{col}"
         );
+    }
+}
+
+#[test]
+#[ignore = "requires DUCKDB_V2_0_0"]
+fn native_packed_and_string_rows_match_live_data() {
+    let exe = fs::canonicalize(std::env::var_os("DUCKDB_V2_0_0").unwrap()).unwrap();
+    for (case, sql, n) in [
+        (
+            "mixed",
+            "CREATE TABLE t AS SELECT (i%8-3)::int a,(i%2000)::bigint b,(i%256)::uinteger c,'text-'||(i%500) d FROM range(5000) t(i)",
+            5000,
+        ),
+        (
+            "direct",
+            "CREATE TABLE t AS SELECT 'example-data-'||i||'-long-suffix' a FROM range(10000) t(i)",
+            10000,
+        ),
+        (
+            "dictionary",
+            "CREATE TABLE t AS SELECT CASE WHEN i=1 THEN NULL WHEN i=2 THEN '' ELSE 'example-data-'||i||'-long-suffix' END a FROM range(10000) t(i)",
+            10000,
+        ),
+        (
+            "inline",
+            r#"SET force_compression='uncompressed'; CREATE TABLE t AS SELECT CASE WHEN i%3=0 THEN NULL ELSE '中文,"'||chr(10)||i END a FROM range(10) t(i)"#,
+            10,
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        salvage_sql(
+            &exe,
+            tmp.path(),
+            "db.duckdb",
+            &format!("SET threads=1; {sql}; CHECKPOINT;"),
+        );
+        let db = tmp.path().join("db.duckdb");
+        let dest = tmp.path().join("out");
+        let report = duckdb_forensics::salvage::salvage_native(&db, &dest).unwrap();
+        assert_eq!(report.status, "decoded_checkpoint", "{case}: {report:?}");
+        let table = &report.tables[0];
+        let rows = table.rows.as_ref().unwrap();
+        assert_eq!(rows.row_count, n);
+        let content = fs::read_to_string(dest.join(&rows.file)).unwrap();
+        assert_eq!(content.lines().count(), n as usize);
+        for (i, line) in content.lines().enumerate() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["rowid"], i);
+            let values = match case {
+                "mixed" => {
+                    serde_json::json!({"0":(i%8) as i32-3,"1":i%2000,"2":i%256,"3":format!("text-{}",i%500)})
+                }
+                "dictionary" if i == 1 => serde_json::json!({"0":null}),
+                "dictionary" if i == 2 => serde_json::json!({"0":""}),
+                "inline" if i % 3 == 0 => serde_json::json!({"0":null}),
+                "inline" => serde_json::json!({"0":format!("中文,\"\n{i}")}),
+                _ => serde_json::json!({"0":format!("example-data-{i}-long-suffix")}),
+            };
+            assert_eq!(v["values"], values, "{case} row {i}");
+        }
+        for part in &table.ranges[0].results {
+            let file = part.file.as_ref().unwrap();
+            let col = &table.columns[part.columns[0]];
+            let sql = format!(
+                "SELECT count(*),countif(value IS DISTINCT FROM {col}::VARCHAR) FROM read_csv('out/{file}',all_varchar=true,allow_quoted_nulls=false) JOIN t ON __salvage_rowid::BIGINT=t.rowid"
+            );
+            assert_eq!(
+                salvage_sql(&exe, tmp.path(), "db.duckdb", &sql),
+                format!("{n},0"),
+                "{case} {col}"
+            );
+        }
     }
 }

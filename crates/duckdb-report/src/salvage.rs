@@ -10,6 +10,8 @@ pub struct SalvageReport {
     pub scope: String,
     pub input_sha256: Option<String>,
     pub wal_present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay: Option<Replay>,
     pub catalog_status: String,
     pub mapping: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -21,6 +23,13 @@ pub struct SalvageReport {
 }
 
 #[derive(Debug, Serialize)]
+pub struct Replay {
+    pub wal_sha256: String,
+    pub flush_end: u64,
+    pub snapshot_sha256: String,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Table {
     pub schema: String,
     pub name: String,
@@ -29,6 +38,15 @@ pub struct Table {
     pub columns: Vec<String>,
     pub skipped_reason: Option<String>,
     pub ranges: Vec<RowRange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rows: Option<Artifact>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Artifact {
+    pub file: String,
+    pub sha256: String,
+    pub row_count: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -39,6 +57,8 @@ pub struct RowRange {
     pub affected_blocks: Vec<u64>,
     pub excluded: Vec<usize>,
     pub results: Vec<Projection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,7 +119,13 @@ impl SalvageReport {
             "Checkpoint salvage · {}\nCatalog: {}   Mapping: {}",
             self.status, self.catalog_status, self.mapping
         );
-        if self.wal_present {
+        if let Some(replay) = &self.replay {
+            let _ = writeln!(
+                out,
+                "Companion WAL included through byte {}. Row IDs belong to the materialized copy.",
+                replay.flush_end
+            );
+        } else if self.wal_present {
             out.push_str("Companion WAL excluded. Later inserts, updates and deletes are outside this snapshot.\n");
         }
         if self.backend.as_deref() == Some("native_csv") {
@@ -120,6 +146,13 @@ impl SalvageReport {
                     out,
                     "  Rows without complete export: {}",
                     t.incomplete_rows()
+                );
+            }
+            if let Some(rows) = &t.rows {
+                let _ = writeln!(
+                    out,
+                    "  Reassembled rows: {} ({})",
+                    rows.row_count, rows.file
                 );
             }
             for r in &t.ranges {

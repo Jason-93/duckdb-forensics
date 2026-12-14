@@ -369,6 +369,16 @@ Export attaches only a hash-checked main-file copy read-only. For each nonempty 
 
 Type IDs 11 through 14 and 28 through 31 use 1, 2, 4 and 8 little-endian bytes respectively for signed and unsigned integers. Constant segments with equal numeric bounds use the encoded scalar. All-null runs require independent validity evidence. The uncompressed validity stream uses low-bit-first indexing. Each physical block is checked again over the exact bytes used for decoding.
 
-The supported RLE shape begins with an eight-byte offset separating fixed-width values from their unsigned 16-bit run lengths. The lengths must be positive and sum to the segment count. BitPacking support requires a reverse directory of four-byte mode-3 descriptors pointing at adjacent base and delta pairs for groups of up to 2,048 rows. Unsupported modes, invalid offsets and out-of-range results prevent publication of that projection.
+The supported RLE shape begins with an eight-byte offset separating fixed-width values from their unsigned 16-bit run lengths. The lengths must be positive and sum to the segment count. BitPacking has a reverse directory of four-byte descriptors for groups of up to 2,048 rows. Mode 3 stores a base and step, mode 4 stores frame-relative deltas and a preceding value, and mode 5 stores frame-relative values. Packed runs use groups of 32 with little-endian bit order. Unsupported modes, invalid offsets and out-of-range results prevent publication of that projection.
 
 The real-engine damage test changes one byte in the first physical segment of a 100,000-row hash column. The native reader skips the affected interval, compares the remaining values with DuckDB hash(rowid) and checks the independent sequential ID column across both intervals. The CLI itself runs no engine during native salvage.
+
+## VARCHAR and row reconstruction
+
+The inline uncompressed subset checks cumulative lengths and reads strings backwards from the dictionary end. The DICT_FSST subset checks the dictionary byte size, entry count, storage mode, length bit width and index bit width. Mode 0 uses raw UTF-8, mode 1 uses compressed dictionary entries, and mode 2 stores compressed values in row order. Supported FSST symbol tables enumerate lengths 2 through 8 then 1. Code 255 consumes one literal byte. Unrecognized headers, invalid UTF-8, invalid dictionary indices and external overflow pointers prevent publication. Empty Validity uses the dictionary's embedded null information.
+
+The native writer uses zero-based column ordinals as JSON keys to preserve identifiers independently of output escaping. It emits SQL NULL explicitly and omits unavailable cells. Hashes identify both the column files and the reconstructed table file.
+
+## WAL snapshot export
+
+Only an exact companion with verified pairing and a complete, Flush-terminated WAL v2 is eligible. The supplied engine opens copied inputs read-only and materializes visible rows with COPY FROM DATABASE. This operation can compact deletes and reorder rows. The subsequent native diagnosis and Parquet readback describe the materialized database. The original main file, WAL, input copies and materialized snapshot are hash-checked before publication. This workflow relies on DuckDB for logical replay and does not extract a per-transaction change stream.

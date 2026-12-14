@@ -38,14 +38,17 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Plan checkpoint salvage or export from a copy as Parquet or native integer CSV
+    /// Plan checkpoint salvage or export from a copy as Parquet or native CSV and JSONL
     #[command(group=clap::ArgGroup::new("salvage_backend").args(["duckdb","native"]))]
     Salvage {
         db_path: PathBuf,
         /// Trusted DuckDB v2.0.0 executable for opt-in export
         #[arg(long, requires = "output_dir")]
         duckdb: Option<PathBuf>,
-        /// Decode supported integer segments in Rust without DuckDB
+        /// Include a matched, fully flushed WAL using DuckDB on isolated copies
+        #[arg(long, requires = "duckdb", conflicts_with = "native")]
+        include_wal: bool,
+        /// Decode supported integer and string segments in Rust without DuckDB
         #[arg(long, requires = "output_dir", conflicts_with = "duckdb")]
         native: bool,
         /// New private directory for the manifest and recovered data
@@ -233,19 +236,22 @@ fn run(cli: Cli) -> Result<ExitCode, AppError> {
             db_path,
             duckdb,
             native,
+            include_wal,
             output_dir,
             format,
         } => {
-            let report = if native {
-                duckdb_forensics::salvage::salvage_native(
-                    &db_path,
-                    output_dir.as_deref().expect("required by clap"),
-                )
-            } else {
-                duckdb_forensics::salvage::salvage(
-                    &db_path,
-                    duckdb.as_deref().zip(output_dir.as_deref()),
-                )
+            use duckdb_forensics::salvage::{salvage, salvage_native, salvage_wal};
+            let report = match (
+                native,
+                include_wal,
+                duckdb.as_deref(),
+                output_dir.as_deref(),
+            ) {
+                (false, true, Some(exe), Some(out)) => salvage_wal(&db_path, exe, out),
+                (true, false, None, Some(out)) => salvage_native(&db_path, out),
+                (false, false, Some(exe), Some(out)) => salvage(&db_path, Some((exe, out))),
+                (false, false, None, None) => salvage(&db_path, None),
+                _ => Err(io::Error::other("invalid salvage options")),
             }
             .map_err(AppError::Salvage)?;
             let rendered = match format {

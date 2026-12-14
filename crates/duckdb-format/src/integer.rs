@@ -23,6 +23,18 @@ fn integer(bytes: &[u8], signed: bool) -> i128 {
     }
 }
 
+/// Little-endian bit stream, padded to groups of 32 by the caller.
+pub(crate) fn unpack(bytes: &[u8], width: usize, index: usize) -> Option<u64> {
+    if !(1..=64).contains(&width) {
+        return None;
+    }
+    let bit = index.checked_mul(width)?;
+    let slice = bytes.get(bit / 8..bit.checked_add(width)?.div_ceil(8))?;
+    let mut word = [0; 16];
+    word[..slice.len()].copy_from_slice(slice);
+    Some(((u128::from_le_bytes(word) >> (bit % 8)) & ((1u128 << width) - 1)) as u64)
+}
+
 /// Decode the requested segment-relative slice. None denotes an unsupported
 /// layout or invalid extent. Nullability is decoded independently.
 pub fn decode(ty: u8, s: &DataSegment, bytes: &[u8], range: Range<usize>) -> Option<Vec<i128>> {
@@ -76,26 +88,58 @@ pub fn decode(ty: u8, s: &DataSegment, bytes: &[u8], range: Range<usize>) -> Opt
             }
         }
         "BitPacking" if !s.validity => {
-            // Mode 3 stores an arithmetic progression per vector. Reject all
-            // other packing modes, including mixed vectors, before publishing.
             let vectors = count.div_ceil(2048);
-            let end = u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
-            if end != bytes.len() as u64 || bytes.len() != 8 + vectors * (2 * w + 4) {
+            if u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?) != bytes.len() as u64 {
                 return None;
             }
+            let mut pos = 8;
+            let limit = bytes.len().checked_sub(vectors * 4)?;
             for i in 0..vectors {
                 let at = bytes.len() - 4 * (i + 1);
-                let tag = u32::from_le_bytes(bytes[at..at + 4].try_into().ok()?);
-                let offset = 8 + i * 2 * w;
-                if tag >> 24 != 3 || tag & 0xffffff != offset as u32 {
+                let tag = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+                if tag & 0xffffff != pos as u32 {
                     return None;
                 }
-                let base = integer(&bytes[offset..offset + w], signed);
-                let step = integer(&bytes[offset + w..offset + 2 * w], true);
-                let start = 2048 * i;
-                for j in range.start.max(start)..range.end.min(start + 2048) {
-                    out.push(base + step * (j - start) as i128);
+                let mode = tag >> 24;
+                let mut scalar = |signed| {
+                    let value = integer(bytes.get(pos..pos + w)?, signed);
+                    pos += w;
+                    Some(value)
+                };
+                let base = scalar(signed || mode == 4)?;
+                let start = i * 2048;
+                let n = (count - start).min(2048);
+                match mode {
+                    3 => {
+                        let step = scalar(true)?;
+                        for j in range.start.max(start)..range.end.min(start + n) {
+                            out.push(base + step * (j - start) as i128);
+                        }
+                    }
+                    4 | 5 => {
+                        let bits = usize::try_from(scalar(false)?).ok()?;
+                        if bits == 0 || bits > w * 8 {
+                            return None;
+                        }
+                        let mut previous = if mode == 4 { scalar(signed)? } else { 0 };
+                        let end = pos + n.div_ceil(32) * 4 * bits;
+                        let packed = bytes.get(pos..end)?;
+                        for j in 0..n {
+                            let value = base + unpack(packed, bits, j)? as i128 + previous;
+                            if mode == 4 {
+                                previous = value;
+                            }
+                            if range.contains(&(start + j)) {
+                                out.push(value);
+                            }
+                        }
+                        pos = end;
+                    }
+                    _ => return None,
                 }
+            }
+            if pos != limit && pos.next_multiple_of(8) != limit {
+                return None;
             }
         }
         _ => return None,

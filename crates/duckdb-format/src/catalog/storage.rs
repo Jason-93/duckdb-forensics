@@ -167,10 +167,11 @@ impl Reader<'_> {
                 2 => "Constant",
                 3 => "RLE",
                 6 => "BitPacking",
+                14 if ty == 0 => "Empty Validity",
                 15 => "DICT_FSST",
                 _ => return Err(Stop::UnsupportedShape),
             };
-            require(constant == (codec == 2))?;
+            require(constant == matches!(codec, 2 | 14))?;
             self.field(104)?;
             let value = self.statistics(ty)?;
             require(self.property(106)? == 1)?;
@@ -204,7 +205,7 @@ pub fn column_segments(
     rows: u64,
 ) -> std::result::Result<Vec<DataSegment>, Stop> {
     let mut segments = column_layout(bytes, ty, rows)?;
-    segments.retain(|s| s.compression != "Constant");
+    segments.retain(|s| s.block_id != crate::INVALID_BLOCK);
     Ok(segments)
 }
 

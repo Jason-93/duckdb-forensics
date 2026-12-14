@@ -139,7 +139,7 @@ impl<'a> Pages<'a> {
                     .checked_sub(segments.len())
                     .ok_or("segment_limit")?;
                 for s in &segments {
-                    if s.compression == "Constant" {
+                    if s.block_id == INVALID_BLOCK {
                         continue;
                     }
                     if out.len() >= budget {

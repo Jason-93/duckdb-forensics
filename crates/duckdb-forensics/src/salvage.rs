@@ -1,4 +1,4 @@
-//! Checkpoint-only salvage. Native metadata establishes candidates, never readability.
+//! Checkpoint salvage with opt-in WAL materialization. Native metadata establishes candidates, never readability.
 use crate::diagnose::{diagnose_layouts, diagnose_native};
 mod csv;
 use crate::oracle::{INIT_SQL, OracleLimits, execute, stream_sha256};
@@ -49,6 +49,7 @@ fn plan(d: Diagnostic) -> SalvageReport {
                 columns: columns.into_iter().map(|c| c.name).collect(),
                 skipped_reason: None,
                 ranges: vec![],
+                rows: None,
             };
             let mut names = BTreeSet::new();
             let skip = if duplicates.contains(&(
@@ -131,6 +132,7 @@ fn plan(d: Diagnostic) -> SalvageReport {
                             affected_blocks: blocks.into_iter().collect(),
                             excluded: excluded.into_iter().collect(),
                             results,
+                            missing: None,
                         });
                     }
                     start = end;
@@ -146,6 +148,7 @@ fn plan(d: Diagnostic) -> SalvageReport {
         scope: "checkpoint_only".into(),
         input_sha256: d.database.input.sha256,
         wal_present: d.wal.is_some(),
+        replay: None,
         catalog_status,
         mapping: d.mapping,
         backend: None,
@@ -284,14 +287,22 @@ fn private_directory(path: &Path) -> io::Result<()> {
 }
 
 pub fn salvage(path: &Path, export: Option<(&Path, &Path)>) -> io::Result<SalvageReport> {
-    run(path, export.map(|(exe, out)| (Some(exe), out)))
+    run(path, export.map(|(exe, out)| (Some(exe), out)), false)
 }
 
 pub fn salvage_native(path: &Path, out: &Path) -> io::Result<SalvageReport> {
-    run(path, Some((None, out)))
+    run(path, Some((None, out)), false)
 }
 
-fn run(path: &Path, export: Option<(Option<&Path>, &Path)>) -> io::Result<SalvageReport> {
+pub fn salvage_wal(path: &Path, exe: &Path, out: &Path) -> io::Result<SalvageReport> {
+    run(path, Some((Some(exe), out)), true)
+}
+
+fn run(
+    path: &Path,
+    export: Option<(Option<&Path>, &Path)>,
+    include_wal: bool,
+) -> io::Result<SalvageReport> {
     if let Some((_, out)) = export {
         if out.try_exists()?
             || out == wal_path(path)
@@ -319,6 +330,31 @@ fn run(path: &Path, export: Option<(Option<&Path>, &Path)>) -> io::Result<Salvag
         .selected_header
         .as_ref()
         .map(|h| h.block_alloc_size);
+    let wal = if include_wal {
+        use duckdb_report::{recovery::WalPairing, wal::WalStatus};
+        let w = diagnosis
+            .wal
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing companion WAL"))?;
+        if diagnosis.wal_pairing != Some(WalPairing::Matched)
+            || w.status != WalStatus::Complete
+            || w.last_good_flush.map(|f| f.end_offset) != Some(w.input.file_size)
+            || w.input.file_size > MAX_COPY
+        {
+            return Err(io::Error::other(
+                "WAL requires matching identifiers and checkpoint, complete verification and a final Flush",
+            ));
+        }
+        Some((
+            w.input
+                .sha256
+                .clone()
+                .ok_or_else(|| io::Error::other("missing WAL hash"))?,
+            w.input.file_size,
+        ))
+    } else {
+        None
+    };
     let mut report = plan(diagnosis);
     let Some((exe, out)) = export else {
         return Ok(report);
@@ -348,7 +384,11 @@ fn run(path: &Path, export: Option<(Option<&Path>, &Path)>) -> io::Result<Salvag
         .input_sha256
         .clone()
         .ok_or_else(|| io::Error::other("no verified input hash"))?;
-    let snapshot = dir.join("snapshot.duckdb");
+    let snapshot = dir.join(if include_wal {
+        "original.duckdb"
+    } else {
+        "snapshot.duckdb"
+    });
     fs::copy(path, &snapshot)?;
     if stream_sha256(&snapshot).map_err(io::Error::other)? != source_hash {
         return Err(io::Error::other(
@@ -372,6 +412,41 @@ fn run(path: &Path, export: Option<(Option<&Path>, &Path)>) -> io::Result<Salvag
             return Err(io::Error::other(
                 "trusted DuckDB v2.0.0 CLI preflight failed",
             ));
+        }
+        if let Some((hash, flush_end)) = &wal {
+            let copied = wal_path(&snapshot);
+            fs::copy(wal_path(path), &copied)?;
+            if stream_sha256(&copied).map_err(io::Error::other)? != *hash {
+                return Err(io::Error::other("WAL changed during copy"));
+            }
+            // Logical materialization compacts deleted slots. Never reuse checkpoint
+            // offsets, table definitions or row IDs for the replayed state.
+            session.run("ATTACH 'original.duckdb' AS src (READ_ONLY); ATTACH 'snapshot.duckdb' AS dst; COPY FROM DATABASE src TO dst; CHECKPOINT dst; DETACH dst;".into())
+                .map_err(|why|io::Error::other(format!("WAL materialization failed ({why})")))?;
+            let materialized = dir.join("snapshot.duckdb");
+            if wal_path(&materialized).try_exists()?
+                || fs::metadata(&materialized)?.len() > MAX_COPY
+            {
+                return Err(io::Error::other(
+                    "incomplete or oversized WAL materialization",
+                ));
+            }
+            let mut fresh = plan(diagnose_native(&materialized).map_err(io::Error::other)?);
+            let snapshot_sha256 = fresh
+                .input_sha256
+                .replace(source_hash.clone())
+                .ok_or_else(|| io::Error::other("missing replay snapshot hash"))?;
+            fresh.scope = "checkpoint_with_wal".into();
+            fresh.wal_present = true;
+            fresh.backend = report.backend;
+            fresh.replay = Some(duckdb_report::salvage::Replay {
+                wal_sha256: hash.clone(),
+                flush_end: *flush_end,
+                snapshot_sha256,
+            });
+            fresh.findings.extend(report.findings);
+            fresh.unknowns.extend(report.unknowns);
+            report = fresh;
         }
         report.engine_version = Some("v2.0.0".into());
         for table in &mut report.tables {
@@ -415,13 +490,29 @@ fn run(path: &Path, export: Option<(Option<&Path>, &Path)>) -> io::Result<Salvag
             ));
         }
     }
+    if let Some(replay) = &report.replay {
+        for input in [wal_path(path), wal_path(&snapshot)] {
+            if stream_sha256(&input).map_err(io::Error::other)? != replay.wal_sha256 {
+                return Err(io::Error::other("WAL changed during export"));
+            }
+        }
+        if stream_sha256(&dir.join("snapshot.duckdb")).map_err(io::Error::other)?
+            != replay.snapshot_sha256
+        {
+            return Err(io::Error::other(
+                "materialized database changed during export",
+            ));
+        }
+    }
     report.status = if report.mapping == "native_checkpoint"
         && report
             .tables
             .iter()
             .all(|t| t.skipped_reason.is_none() && t.incomplete_rows == Some(0))
     {
-        if exe.is_some() {
+        if include_wal {
+            "verified_replay"
+        } else if exe.is_some() {
             "verified_checkpoint"
         } else {
             "decoded_checkpoint"
@@ -442,6 +533,9 @@ fn run(path: &Path, export: Option<(Option<&Path>, &Path)>) -> io::Result<Salvag
         if let Some(file) = &item.file {
             fs::rename(dir.join(file), out.join(file))?;
         }
+    }
+    for rows in report.tables.iter().filter_map(|t| t.rows.as_ref()) {
+        fs::rename(dir.join(&rows.file), out.join(&rows.file))?;
     }
     fs::write(out.join("manifest.json"), manifest)?;
     Ok(report)

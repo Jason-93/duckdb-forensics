@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod integer;
+pub mod varchar;
 pub mod wal;
 
 use std::error::Error;

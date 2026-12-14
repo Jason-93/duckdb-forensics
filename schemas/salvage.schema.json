@@ -29,11 +29,15 @@
         "plan",
         "partial",
         "verified_checkpoint",
-        "decoded_checkpoint"
+        "decoded_checkpoint",
+        "verified_replay"
       ]
     },
     "scope": {
-      "const": "checkpoint_only"
+      "enum": [
+        "checkpoint_only",
+        "checkpoint_with_wal"
+      ]
     },
     "input_sha256": {
       "type": [
@@ -84,6 +88,28 @@
         "native_csv",
         "duckdb_parquet"
       ]
+    },
+    "replay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "wal_sha256",
+        "flush_end",
+        "snapshot_sha256"
+      ],
+      "properties": {
+        "wal_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "flush_end": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "snapshot_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
     }
   },
   "$defs": {
@@ -129,6 +155,28 @@
           "items": {
             "$ref": "#/$defs/range"
           }
+        },
+        "rows": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "file",
+            "row_count",
+            "sha256"
+          ],
+          "properties": {
+            "file": {
+              "type": "string",
+              "pattern": "^rows-[0-9]{4,}[.]jsonl$"
+            },
+            "row_count": {
+              "$ref": "report-common.schema.json#/$defs/offset"
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
         }
       }
     },
@@ -170,6 +218,13 @@
           "items": {
             "$ref": "#/$defs/projection"
           }
+        },
+        "missing": {
+          "type": "array",
+          "items": {
+            "$ref": "report-common.schema.json#/$defs/offset"
+          },
+          "uniqueItems": true
         }
       }
     },
@@ -253,6 +308,46 @@
           "sha256": {
             "type": "null"
           }
+        }
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "scope": {
+        "const": "checkpoint_with_wal"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "replay"
+    ],
+    "properties": {
+      "wal_present": {
+        "const": true
+      },
+      "backend": {
+        "const": "duckdb_parquet"
+      },
+      "status": {
+        "enum": [
+          "partial",
+          "verified_replay"
+        ]
+      }
+    }
+  },
+  "else": {
+    "not": {
+      "required": [
+        "replay"
+      ]
+    },
+    "properties": {
+      "status": {
+        "not": {
+          "const": "verified_replay"
         }
       }
     }
