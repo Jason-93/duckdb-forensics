@@ -91,11 +91,19 @@ impl Reader<'_> {
         self.property(102)?;
         self.field(103)?;
         match ty {
-            10..=15 | 28..=31 => {
+            10..=15 | 19 | 21..=23 | 28..=31 => {
                 for (slot, id) in bounds.iter_mut().zip([200, 201]) {
                     self.field(id)?;
                     require(self.property(100)? == 1)?;
                     self.field(101)?;
+                    if matches!(ty, 22 | 23) {
+                        let mut bytes = [0; 8];
+                        let width = if ty == 22 { 4 } else { 8 };
+                        bytes[..width].copy_from_slice(self.take(width)?);
+                        *slot = Some(u64::from_le_bytes(bytes) as i128);
+                        self.field(u16::MAX)?;
+                        continue;
+                    }
                     let begin = self.pos;
                     self.skip_scalar()?;
                     let raw = &self.bytes[begin..self.pos];
@@ -168,6 +176,7 @@ impl Reader<'_> {
                 3 => "RLE",
                 6 => "BitPacking",
                 14 if ty == 0 => "Empty Validity",
+                10 if matches!(ty, 22 | 23) => "ALP",
                 15 => "DICT_FSST",
                 _ => return Err(Stop::UnsupportedShape),
             };
@@ -243,6 +252,10 @@ pub fn row_groups(
         require(ty != 0)?;
         r.expect(&[1, 100, 0])?;
         r.statistics(ty)?;
+        if ty == 10 && r.next_field()? == u16::MAX {
+            r.field(u16::MAX)?;
+            continue;
+        }
         r.expect(&[101, 0, 1])?;
         r.optional_number(100)?;
         r.optional_number(101)?;

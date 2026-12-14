@@ -1,10 +1,15 @@
 //! Checkpoint salvage with opt-in WAL materialization. Native metadata establishes candidates, never readability.
 use crate::diagnose::{diagnose_layouts, diagnose_native};
+mod cache;
 mod csv;
+mod inventory;
+mod rebuild;
+mod selection;
 use crate::oracle::{INIT_SQL, OracleLimits, execute, stream_sha256};
 use crate::recover::wal_path;
 use duckdb_report::diagnostic::{CatalogObject, Diagnostic};
 use duckdb_report::salvage::{Projection, RowRange, SalvageReport, State, Table};
+pub use selection::Options;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
@@ -13,6 +18,34 @@ use std::path::Path;
 const MAX_PROJECTIONS: usize = 256;
 const MAX_COPY: u64 = 16 * 1024 * 1024 * 1024;
 const ROW_ID: &str = "__salvage_rowid";
+
+fn invalid_identifier(table: &Table) -> Option<&'static str> {
+    let mut names = BTreeSet::new();
+    if table
+        .columns
+        .iter()
+        .any(|c| !names.insert(c.to_ascii_lowercase()))
+    {
+        Some("ambiguous_identifier")
+    } else if table
+        .columns
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("rowid") || c.eq_ignore_ascii_case(ROW_ID))
+    {
+        Some("rowid_name_conflict")
+    } else if table
+        .columns
+        .iter()
+        .chain([&table.name, &table.schema])
+        .any(|s| s.is_empty() || s.chars().any(char::is_control))
+    {
+        Some("unsupported_identifier")
+    } else if table.columns.iter().map(|s| s.len() + 3).sum::<usize>() > 16000 {
+        Some("projection_too_wide")
+    } else {
+        None
+    }
+}
 
 fn plan(d: Diagnostic) -> SalvageReport {
     let mut tables = vec![];
@@ -45,41 +78,25 @@ fn plan(d: Diagnostic) -> SalvageReport {
                 schema,
                 name,
                 declared_rows,
+                engine_planned: false,
                 incomplete_rows: None,
                 columns: columns.into_iter().map(|c| c.name).collect(),
                 skipped_reason: None,
                 ranges: vec![],
                 rows: None,
+                coverage: None,
             };
-            let mut names = BTreeSet::new();
             let skip = if duplicates.contains(&(
                 table.schema.to_ascii_lowercase(),
                 table.name.to_ascii_lowercase(),
-            )) || table
-                .columns
-                .iter()
-                .any(|c| !names.insert(c.to_ascii_lowercase()))
-            {
+            )) {
                 Some("ambiguous_identifier")
+            } else if let Some(reason) = invalid_identifier(&table) {
+                Some(reason)
             } else if row_group_counts.is_none() {
                 Some("mapping_unavailable")
             } else if d.database.blocks.issues_omitted != 0 {
                 Some("block_diagnostics_incomplete")
-            } else if table
-                .columns
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case("rowid") || c.eq_ignore_ascii_case(ROW_ID))
-            {
-                Some("rowid_name_conflict")
-            } else if table
-                .columns
-                .iter()
-                .chain([&table.name, &table.schema])
-                .any(|s| s.is_empty() || s.chars().any(char::is_control))
-            {
-                Some("unsupported_identifier")
-            } else if table.columns.iter().map(|s| s.len() + 3).sum::<usize>() > 16000 {
-                Some("projection_too_wide")
             } else {
                 None
             };
@@ -129,6 +146,7 @@ fn plan(d: Diagnostic) -> SalvageReport {
                             group,
                             start: pair[0],
                             end: pair[1],
+                            visible_rows: None,
                             affected_blocks: blocks.into_iter().collect(),
                             excluded: excluded.into_iter().collect(),
                             results,
@@ -151,9 +169,13 @@ fn plan(d: Diagnostic) -> SalvageReport {
         replay: None,
         catalog_status,
         mapping: d.mapping,
+        engine_catalog: None,
         backend: None,
         engine_version: None,
         tables,
+        selection: None,
+        coverage: None,
+        rebuilt: None,
         findings: d.findings,
         unknowns: d.unknowns,
     }
@@ -167,6 +189,9 @@ struct Session<'a> {
     exe: &'a Path,
     dir: &'a Path,
     attempts: usize,
+    reused: usize,
+    max_parts: usize,
+    cache: Option<cache::Cache>,
 }
 
 impl Session<'_> {
@@ -205,12 +230,11 @@ impl Session<'_> {
         &mut self,
         relation: &str,
         names: &[String],
-        start: u64,
-        end: u64,
+        range: &RowRange,
         columns: Vec<usize>,
     ) -> Projection {
         let mut result = Projection::candidate(columns);
-        if self.attempts >= MAX_PROJECTIONS {
+        if self.attempts >= 4096 || (self.cache.is_none() && self.attempts >= self.max_parts) {
             result.status = State::NotAttempted;
             result.reason = Some("attempt_limit".into());
             return result;
@@ -223,6 +247,7 @@ impl Session<'_> {
             .map(|&i| ident(&names[i]))
             .collect::<Vec<_>>()
             .join(",");
+        let (start, end) = (range.start, range.end);
         let select = format!(
             "SELECT rowid AS {ROW_ID},{projection} FROM {relation}
                 WHERE rowid >= {start} AND rowid < {end}"
@@ -230,13 +255,35 @@ impl Session<'_> {
         let metrics = format!(
             "count(*),count(DISTINCT {ROW_ID}),min({ROW_ID}),max({ROW_ID}),bit_xor(hash(*COLUMNS(*)))"
         );
+        let key = self.cache.as_ref().map(|c| c.key(&select));
+        let dest = self.dir.join(&file);
+        let hit = match key.as_ref().map(|k| cache::restore(k, &dest)).transpose() {
+            Ok(hit) => hit.unwrap_or(false),
+            Err(_) => {
+                result.status = State::Failed;
+                result.reason = Some("resume_integrity_failed".into());
+                return result;
+            }
+        };
+        if hit {
+            self.reused += 1;
+        } else if self.attempts - self.reused > self.max_parts {
+            result.status = State::NotAttempted;
+            result.reason = Some("attempt_limit".into());
+            return result;
+        }
+        let copy = if hit {
+            String::new()
+        } else {
+            format!("COPY ({select}) TO '{file}' (FORMAT PARQUET);")
+        };
         let sql = format!(
             "ATTACH 'snapshot.duckdb' AS evidence (READ_ONLY);
-            COPY ({select}) TO '{file}' (FORMAT PARQUET);
+            {copy}
             SELECT {metrics} FROM ({select}) AS src;"
         );
         let check = format!("SELECT {metrics} FROM read_parquet('{file}');");
-        let n = end - start;
+        let n = range.visible_rows.unwrap_or(end - start);
         let expected = format!("{n},{n},{start},{},", end - 1);
         let attempt = self
             .run(sql)
@@ -262,6 +309,15 @@ impl Session<'_> {
             .and_then(|_| stream_sha256(&self.dir.join(&file)).map_err(|_| "hash_failed"));
         match attempt {
             Ok(hash) => {
+                if !hit
+                    && let Some(k) = &key
+                    && cache::save(k, &dest, &hash).is_err()
+                {
+                    result.status = State::Failed;
+                    result.reason = Some("resume_write_failed".into());
+                    return result;
+                }
+                result.resumed = hit;
                 result.status = State::Verified;
                 result.file = Some(file);
                 result.sha256 = Some(hash);
@@ -287,22 +343,56 @@ fn private_directory(path: &Path) -> io::Result<()> {
 }
 
 pub fn salvage(path: &Path, export: Option<(&Path, &Path)>) -> io::Result<SalvageReport> {
-    run(path, export.map(|(exe, out)| (Some(exe), out)), false)
+    run(
+        path,
+        export.map(|(exe, out)| (Some(exe), out)),
+        false,
+        false,
+        &Options::default(),
+    )
 }
 
 pub fn salvage_native(path: &Path, out: &Path) -> io::Result<SalvageReport> {
-    run(path, Some((None, out)), false)
+    run(path, Some((None, out)), false, false, &Options::default())
 }
 
 pub fn salvage_wal(path: &Path, exe: &Path, out: &Path) -> io::Result<SalvageReport> {
-    run(path, Some((Some(exe), out)), true)
+    run(
+        path,
+        Some((Some(exe), out)),
+        true,
+        false,
+        &Options::default(),
+    )
 }
 
-fn run(
+pub fn salvage_auto(path: &Path, exe: &Path, out: &Path) -> io::Result<SalvageReport> {
+    run(
+        path,
+        Some((Some(exe), out)),
+        false,
+        true,
+        &Options::default(),
+    )
+}
+
+pub fn run(
     path: &Path,
     export: Option<(Option<&Path>, &Path)>,
     include_wal: bool,
+    auto: bool,
+    options: &Options,
 ) -> io::Result<SalvageReport> {
+    if auto && !matches!(export, Some((Some(_), _))) {
+        return Err(io::Error::other(
+            "auto requires DuckDB and output directory",
+        ));
+    }
+    if auto && include_wal {
+        return Err(io::Error::other("auto only supports checkpoint recovery"));
+    }
+    options.validate(export, include_wal)?;
+    let max_copy = options.max_copy_bytes.unwrap_or(MAX_COPY);
     if let Some((_, out)) = export {
         if out.try_exists()?
             || out == wal_path(path)
@@ -314,12 +404,12 @@ fn run(
                 "use a new output directory, distinct from evidence paths",
             ));
         }
-        if fs::metadata(path)?.len() > MAX_COPY {
-            return Err(io::Error::other("snapshot exceeds 16 GiB copy budget"));
+        if fs::metadata(path)?.len() > max_copy {
+            return Err(io::Error::other("snapshot exceeds copy budget"));
         }
     }
     let mut layouts = crate::native::Layouts::new();
-    let diagnosis = if matches!(export, Some((None, _))) {
+    let diagnosis = if auto || matches!(export, Some((None, _))) || options.parts() > 256 {
         diagnose_layouts(path, &mut layouts)
     } else {
         diagnose_native(path)
@@ -336,13 +426,22 @@ fn run(
             .wal
             .as_ref()
             .ok_or_else(|| io::Error::other("missing companion WAL"))?;
+        let last = w.last_good_flush.map(|f| f.end_offset);
+        let end = match options.through_flush.as_deref() {
+            None if w.status == WalStatus::Complete && last == Some(w.input.file_size) => last,
+            None => None,
+            Some("last") => last,
+            Some(value) => value.parse::<u64>().ok().filter(|n| {
+                last.is_some_and(|l| *n <= l)
+                    && (Some(*n) == last || w.confirmed_flushes.iter().any(|f| f.end_offset == *n))
+            }),
+        };
         if diagnosis.wal_pairing != Some(WalPairing::Matched)
-            || w.status != WalStatus::Complete
-            || w.last_good_flush.map(|f| f.end_offset) != Some(w.input.file_size)
-            || w.input.file_size > MAX_COPY
+            || end.is_none()
+            || w.input.file_size > max_copy
         {
             return Err(io::Error::other(
-                "WAL requires matching identifiers and checkpoint, complete verification and a final Flush",
+                "WAL requires matching identifiers and checkpoint, a final Flush or an explicitly selected trusted Flush end",
             ));
         }
         Some((
@@ -350,18 +449,21 @@ fn run(
                 .sha256
                 .clone()
                 .ok_or_else(|| io::Error::other("missing WAL hash"))?,
-            w.input.file_size,
+            end.unwrap(),
         ))
     } else {
         None
     };
     let mut report = plan(diagnosis);
     let Some((exe, out)) = export else {
+        options.select(&mut report)?;
         return Ok(report);
     };
 
     report.backend = Some(
-        if exe.is_some() {
+        if auto {
+            "auto"
+        } else if exe.is_some() {
             "duckdb_parquet"
         } else {
             "native_csv"
@@ -407,6 +509,9 @@ fn run(
             exe: &exe,
             dir,
             attempts: 0,
+            reused: 0,
+            max_parts: options.parts(),
+            cache: None,
         };
         if session.run("SELECT version();".into()).as_deref() != Ok("v2.0.0") {
             return Err(io::Error::other(
@@ -415,8 +520,18 @@ fn run(
         }
         if let Some((hash, flush_end)) = &wal {
             let copied = wal_path(&snapshot);
-            fs::copy(wal_path(path), &copied)?;
-            if stream_sha256(&copied).map_err(io::Error::other)? != *hash {
+            use std::io::Read;
+            let full = dir.join("complete.wal");
+            fs::copy(wal_path(path), &full)?;
+            let size = fs::metadata(&full)?.len();
+            let mut source = fs::File::open(&full)?.take(*flush_end);
+            let mut dst = fs::File::create_new(&copied)?;
+            if io::copy(&mut source, &mut dst)? != *flush_end {
+                return Err(io::Error::other("incomplete WAL prefix"));
+            }
+            drop(dst);
+            let prefix_sha256 = stream_sha256(&copied).map_err(io::Error::other)?;
+            if stream_sha256(&full).map_err(io::Error::other)? != *hash {
                 return Err(io::Error::other("WAL changed during copy"));
             }
             // Logical materialization compacts deleted slots. Never reuse checkpoint
@@ -425,7 +540,7 @@ fn run(
                 .map_err(|why|io::Error::other(format!("WAL materialization failed ({why})")))?;
             let materialized = dir.join("snapshot.duckdb");
             if wal_path(&materialized).try_exists()?
-                || fs::metadata(&materialized)?.len() > MAX_COPY
+                || fs::metadata(&materialized)?.len() > max_copy
             {
                 return Err(io::Error::other(
                     "incomplete or oversized WAL materialization",
@@ -442,33 +557,48 @@ fn run(
             fresh.replay = Some(duckdb_report::salvage::Replay {
                 wal_sha256: hash.clone(),
                 flush_end: *flush_end,
+                prefix_sha256,
+                omitted_bytes: size - *flush_end,
                 snapshot_sha256,
             });
             fresh.findings.extend(report.findings);
             fresh.unknowns.extend(report.unknowns);
             report = fresh;
         }
+        if let Some(root) = &options.resume_dir {
+            if root == out
+                || root.as_path() == wal_path(path)
+                || root.extension().is_some_and(|e| {
+                    e.eq_ignore_ascii_case("wal") || e.eq_ignore_ascii_case("duckdb")
+                })
+            {
+                return Err(io::Error::other(
+                    "use a separate resume directory outside evidence paths",
+                ));
+            }
+            session.cache = Some(cache::Cache::open(root, format!("{source_hash}:{wal:?}"))?);
+        }
         report.engine_version = Some("v2.0.0".into());
+        if report.mapping != "native_checkpoint" {
+            inventory::supplement(&session, &mut report);
+        }
+        options.select(&mut report)?;
         for table in &mut report.tables {
             let relation = format!("evidence.{}.{}", ident(&table.schema), ident(&table.name));
             for range in &mut table.ranges {
                 let Some(candidate) = range.results.pop() else {
                     continue;
                 };
-                let first = session.export(
-                    &relation,
-                    &table.columns,
-                    range.start,
-                    range.end,
-                    candidate.columns,
-                );
-                if first.status == State::Failed && first.columns.len() > 1 {
+                let first = session.export(&relation, &table.columns, range, candidate.columns);
+                if first.status == State::Failed
+                    && first.reason.as_deref() != Some("resume_integrity_failed")
+                    && first.columns.len() > 1
+                {
                     for i in first.columns {
                         range.results.push(session.export(
                             &relation,
                             &table.columns,
-                            range.start,
-                            range.end,
+                            range,
                             vec![i],
                         ));
                     }
@@ -477,11 +607,62 @@ fn run(
                 }
             }
         }
-    } else if let Some(alloc) = alloc {
-        csv::export(&snapshot, dir, alloc, layouts, &mut report)?;
+    }
+    if exe.is_none() {
+        options.select(&mut report)?;
+    }
+    if (exe.is_none() || auto)
+        && let Some(alloc) = alloc
+    {
+        csv::export(
+            &snapshot,
+            dir,
+            alloc,
+            layouts,
+            &mut report,
+            options.parts(),
+            options.max_cells.unwrap_or(16_000_000),
+        )?;
     }
     for table in &mut report.tables {
-        table.incomplete_rows = Some(table.incomplete_rows());
+        for range in &mut table.ranges {
+            let mut missing = range.excluded.clone();
+            for p in &range.results {
+                if !matches!(p.status, State::Decoded | State::Verified) {
+                    missing.extend_from_slice(&p.columns);
+                }
+            }
+            missing.sort_unstable();
+            range.missing = Some(missing);
+        }
+        if !table.engine_planned || table.skipped_reason.is_none() {
+            table.incomplete_rows = Some(table.incomplete_rows());
+        }
+    }
+    let mut rebuild_failed = false;
+    if options.rebuild {
+        let exe = exe
+            .ok_or_else(|| io::Error::other("rebuild requires DuckDB"))?
+            .canonicalize()?;
+        let session = Session {
+            dir,
+            exe: &exe,
+            attempts: 0,
+            reused: 0,
+            max_parts: 0,
+            cache: None,
+        };
+        match rebuild::build(&session, &report) {
+            Ok(artifact) => report.rebuilt = Some(artifact),
+            Err(reason) => {
+                rebuild_failed = true;
+                report.unknowns.push(duckdb_report::Unknown {
+                    code: "rebuild_failed".into(),
+                    structure_path: "rebuilt".into(),
+                    reason: format!("Database rebuild failed ({reason}). Accepted parts retained."),
+                });
+            }
+        }
     }
     for input in [path, snapshot.as_path()] {
         if stream_sha256(input).map_err(io::Error::other)? != source_hash {
@@ -491,7 +672,10 @@ fn run(
         }
     }
     if let Some(replay) = &report.replay {
-        for input in [wal_path(path), wal_path(&snapshot)] {
+        if stream_sha256(&wal_path(&snapshot)).map_err(io::Error::other)? != replay.prefix_sha256 {
+            return Err(io::Error::other("WAL prefix changed during recovery"));
+        }
+        for input in [wal_path(path), dir.join("complete.wal")] {
             if stream_sha256(&input).map_err(io::Error::other)? != replay.wal_sha256 {
                 return Err(io::Error::other("WAL changed during export"));
             }
@@ -504,7 +688,9 @@ fn run(
             ));
         }
     }
-    report.status = if report.mapping == "native_checkpoint"
+    report.status = if !rebuild_failed
+        && (report.mapping == "native_checkpoint"
+            || report.engine_catalog.as_deref() == Some("complete"))
         && report
             .tables
             .iter()
@@ -512,6 +698,15 @@ fn run(
     {
         if include_wal {
             "verified_replay"
+        } else if auto
+            && report
+                .tables
+                .iter()
+                .flat_map(|t| &t.ranges)
+                .flat_map(|r| &r.results)
+                .any(|p| p.status == State::Decoded)
+        {
+            "decoded_checkpoint"
         } else if exe.is_some() {
             "verified_checkpoint"
         } else {
@@ -521,6 +716,7 @@ fn run(
         "partial"
     }
     .into();
+    report.summarize();
     let manifest = serde_json::to_vec_pretty(&report)?;
     // Reserve a fresh directory exclusively. Publish only verified artifacts, manifest last.
     private_directory(out)?;
@@ -536,6 +732,12 @@ fn run(
     }
     for rows in report.tables.iter().filter_map(|t| t.rows.as_ref()) {
         fs::rename(dir.join(&rows.file), out.join(&rows.file))?;
+    }
+    if let Some(db) = &report.rebuilt {
+        fs::rename(dir.join(&db.file), out.join(&db.file))?;
+    }
+    if options.html {
+        fs::write(out.join("report.html"), report.html())?;
     }
     fs::write(out.join("manifest.json"), manifest)?;
     Ok(report)

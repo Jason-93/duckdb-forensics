@@ -1,5 +1,5 @@
 //! Opt-in native export. Never hand a damaged segment to a decompressor.
-use super::{MAX_PROJECTIONS, Projection, ROW_ID, SalvageReport, State, stream_sha256};
+use super::{Projection, ROW_ID, SalvageReport, State, stream_sha256};
 use crate::native::{ColumnLayout, Layouts};
 use duckdb_format::{checked_block_location, duckdb_checksum, integer};
 use std::fs::File;
@@ -11,8 +11,13 @@ use std::path::Path;
 #[serde(untagged)]
 enum Cell {
     Number(i128),
+    Bool(bool),
+    Float(f32),
+    Double(f64),
     Text(String),
 }
+
+mod scalar;
 
 struct Blocks {
     text_left: usize,
@@ -89,7 +94,12 @@ impl Blocks {
             } else if s.compression == "Constant" && s.constant.is_none() {
                 out.resize_with(out.len() + slice.len(), || None);
             } else {
-                let decoded = integer::decode(col.ty, s, data, slice)
+                if matches!(col.ty, 22 | 23)
+                    && !matches!(s.compression, "Constant" | "Uncompressed")
+                {
+                    return Err("unsupported_float_encoding");
+                }
+                let decoded = integer::decode(scalar::physical(col)?, s, data, slice)
                     .ok_or("unsupported_integer_encoding")?;
                 out.extend(decoded.into_iter().map(|v| Some(Cell::Number(v))));
             }
@@ -100,6 +110,14 @@ impl Blocks {
         for (v, valid) in out.iter_mut().zip(mask) {
             if valid == 0 {
                 *v = None;
+            } else if let Some(Cell::Number(n)) = v {
+                let value = scalar::logical(col, *n)?;
+                if let Cell::Text(text) = &value {
+                    text_left = text_left
+                        .checked_sub(text.len())
+                        .ok_or("native_text_limit")?;
+                }
+                *v = Some(value);
             } else if v.is_none() && !embedded {
                 return Err("unknown_constant");
             }
@@ -109,12 +127,18 @@ impl Blocks {
     }
 }
 
+fn retryable(p: &Projection) -> bool {
+    p.status == State::Failed && p.reason.as_deref() == Some("copy_failed")
+}
+
 pub(super) fn export(
     snapshot: &Path,
     dir: &Path,
     alloc: u64,
     mut layouts: Layouts,
     report: &mut SalvageReport,
+    max_parts: usize,
+    mut budget: u64,
 ) -> io::Result<()> {
     let mut blocks = Blocks {
         file: File::open(snapshot)?,
@@ -122,10 +146,14 @@ pub(super) fn export(
         remaining: 4096,
         text_left: 64 * 1024 * 1024,
     };
+    let auto = report.backend.as_deref() == Some("auto");
     let mut attempts = 0;
-    let mut budget = 16_000_000u64;
+
     for (tid, table) in report.tables.iter_mut().enumerate() {
-        if table.ranges.is_empty() {
+        if table.engine_planned
+            || table.ranges.is_empty()
+            || (auto && !table.ranges.iter().flat_map(|r| &r.results).any(retryable))
+        {
             continue;
         }
         let groups = layouts
@@ -143,19 +171,27 @@ pub(super) fn export(
                 group = Some(range.group);
             }
             let mut assembled = Vec::new();
-            let Some(candidate) = range.results.pop() else {
-                range.missing = Some(range.excluded.clone());
-                continue;
-            };
-            let mut columns = candidate.columns.into_iter();
+            let mut pending = Vec::new();
+            range.results.retain(|p| {
+                if (!auto && p.status == State::Candidate) || (auto && retryable(p)) {
+                    pending.extend_from_slice(&p.columns);
+                    false
+                } else {
+                    true
+                }
+            });
+            let mut columns = pending.into_iter();
             while let Some(index) = columns.next() {
                 let mut part = Projection::candidate(vec![index]);
+                if auto {
+                    part.engine_failure = Some("copy_failed".into());
+                }
                 let col = &groups[range.group][index];
                 let count = range.end - range.start;
-                if attempts >= MAX_PROJECTIONS
+                if attempts >= max_parts
                     || count > budget
-                    || count * (assembled.len() as u64 + 1) > 2_000_000
                     || count > 1_048_576
+                    || count * (assembled.len() as u64 + 1) > 2_000_000
                     || blocks.remaining == 0
                 {
                     part.columns.extend(columns);
@@ -164,7 +200,13 @@ pub(super) fn export(
                     range.results.push(part);
                     break;
                 }
-                if !matches!(col.ty,11..=14|25|28..=31) {
+                if col.segments.is_empty() {
+                    part.status = State::NotAttempted;
+                    part.reason = Some("column_layout_unavailable".into());
+                    range.results.push(part);
+                    continue;
+                }
+                if !matches!(col.ty,10..=15|19|21..=23|25|28..=31) {
                     part.status = State::NotAttempted;
                     part.reason = Some("unsupported_type".into());
                     range.results.push(part);
@@ -181,13 +223,18 @@ pub(super) fn export(
                         for (id, value) in (range.start..range.end).zip(&values) {
                             match value {
                                 Some(Cell::Number(v)) => writeln!(writer, "{id},{v}")?,
+                                Some(Cell::Bool(v)) => writeln!(writer, "{id},{v}")?,
+                                Some(Cell::Float(v)) => writeln!(writer, "{id},{v}")?,
+                                Some(Cell::Double(v)) => writeln!(writer, "{id},{v}")?,
                                 Some(Cell::Text(v)) => {
                                     writeln!(writer, "{id},\"{}\"", v.replace('"', "\"\""))?
                                 }
                                 None => writeln!(writer, "{id},")?,
                             }
                         }
-                        assembled.push((index, values));
+                        if !auto {
+                            assembled.push((index, values));
+                        }
                         writer.flush()?;
                         drop(writer);
                         part.sha256 = Some(stream_sha256(&path).map_err(io::Error::other)?);
@@ -201,16 +248,8 @@ pub(super) fn export(
                 }
                 range.results.push(part);
             }
-            let mut missing = range.excluded.clone();
-            for p in &range.results {
-                if p.status != State::Decoded {
-                    missing.extend_from_slice(&p.columns);
-                }
-            }
-            missing.sort_unstable();
-            range.missing = Some(missing);
             // Missing keys are unknown. JSON null denotes an observed SQL NULL.
-            if !assembled.is_empty() {
+            if !auto && !assembled.is_empty() {
                 for (i, id) in (range.start..range.end).enumerate() {
                     write!(rows_writer, r#"{{"rowid":{id},"values":{{"#)?;
                     for (n, (index, values)) in assembled.iter().enumerate() {

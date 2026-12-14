@@ -42,13 +42,18 @@ enum Command {
     #[command(group=clap::ArgGroup::new("salvage_backend").args(["duckdb","native"]))]
     Salvage {
         db_path: PathBuf,
+        #[command(flatten)]
+        options: Box<duckdb_forensics::salvage::Options>,
         /// Trusted DuckDB v2.0.0 executable for opt-in export
         #[arg(long, requires = "output_dir")]
         duckdb: Option<PathBuf>,
+        /// Retry failed checkpoint reads with Rust in auto mode
+        #[arg(long, value_enum, requires = "duckdb", conflicts_with = "native")]
+        strategy: Option<Strategy>,
         /// Include a matched, fully flushed WAL using DuckDB on isolated copies
         #[arg(long, requires = "duckdb", conflicts_with = "native")]
         include_wal: bool,
-        /// Decode supported integer and string segments in Rust without DuckDB
+        /// Decode supported scalar columns in Rust without DuckDB
         #[arg(long, requires = "output_dir", conflicts_with = "duckdb")]
         native: bool,
         /// New private directory for the manifest and recovered data
@@ -144,6 +149,9 @@ enum Command {
             help = "Group retained entries by Flush and show declared chunk dimensions"
         )]
         timeline: bool,
+        /// Reveal supported row values and names from trusted Flush groups
+        #[arg(long)]
+        changes: bool,
         #[arg(
             long,
             requires = "timeline",
@@ -160,6 +168,12 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Strategy {
+    Engine,
+    Auto,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -235,24 +249,20 @@ fn run(cli: Cli) -> Result<ExitCode, AppError> {
         Command::Salvage {
             db_path,
             duckdb,
-            native,
+            native: _,
+            options,
+            strategy,
             include_wal,
             output_dir,
             format,
         } => {
-            use duckdb_forensics::salvage::{salvage, salvage_native, salvage_wal};
-            let report = match (
-                native,
+            let report = duckdb_forensics::salvage::run(
+                &db_path,
+                output_dir.as_deref().map(|dir| (duckdb.as_deref(), dir)),
                 include_wal,
-                duckdb.as_deref(),
-                output_dir.as_deref(),
-            ) {
-                (false, true, Some(exe), Some(out)) => salvage_wal(&db_path, exe, out),
-                (true, false, None, Some(out)) => salvage_native(&db_path, out),
-                (false, false, Some(exe), Some(out)) => salvage(&db_path, Some((exe, out))),
-                (false, false, None, None) => salvage(&db_path, None),
-                _ => Err(io::Error::other("invalid salvage options")),
-            }
+                matches!(strategy, Some(Strategy::Auto)),
+                &options,
+            )
             .map_err(AppError::Salvage)?;
             let rendered = match format {
                 OutputFormat::Text => report.text(),
@@ -414,22 +424,27 @@ fn run(cli: Cli) -> Result<ExitCode, AppError> {
         }
         Command::Wal {
             wal_path,
+            changes,
             timeline,
             show_names,
             resync,
             format,
             output,
         } => {
-            let report = inspect_wal_with_options(
+            let mut report = inspect_wal_with_options(
                 &wal_path,
                 Default::default(),
                 WalOptions {
-                    timeline,
-                    show_names,
+                    timeline: timeline || changes,
+                    show_names: show_names || changes,
                     resync,
                 },
             )
             .map_err(AppError::WalInspect)?;
+            if changes {
+                duckdb_forensics::wal::decode_changes(&wal_path, &mut report)
+                    .map_err(AppError::WalInspect)?;
+            }
             let rendered = match format {
                 OutputFormat::Text => render_wal_text(&report),
                 OutputFormat::Json => {

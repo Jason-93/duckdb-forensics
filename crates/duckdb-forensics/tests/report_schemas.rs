@@ -80,7 +80,15 @@ fn all_normal_reports_validate_against_their_schema() {
     let native =
         duckdb_forensics::salvage::salvage_native(&database, &directory.path().join("native"))
             .unwrap();
-    assert_valid("salvage", &serde_json::to_value(native).unwrap());
+    let mut native_json = serde_json::to_value(native).unwrap();
+    assert_valid("salvage", &native_json);
+    native_json["backend"] = "auto".into();
+    native_json["engine_catalog"] = "complete".into();
+    native_json["tables"][0]["ranges"][0]["results"][0]["engine_failure"] = "copy_failed".into();
+    assert_valid("salvage", &native_json);
+    native_json["tables"][0]["ranges"][0]["results"][0]["engine_failure"] =
+        "readback_mismatch".into();
+    assert!(!validator("salvage").is_valid(&native_json));
     let inspection = inspect_path(&database, false).expect("inspection");
     let inspection_json = serde_json::to_value(&inspection).expect("inspection JSON");
     assert_valid("inspection-report", &inspection_json);
@@ -249,4 +257,47 @@ fn diagnosis_and_experiment_contracts_are_serializable() {
         "recovery-experiment",
         &serde_json::to_value(report).unwrap(),
     );
+}
+
+#[test]
+fn changes_are_opt_in_and_bound_to_trusted_flushes() {
+    use duckdb_forensics::wal::{WalOptions, decode_changes, inspect_wal_with_options};
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("input.wal");
+    fs::write(&wal, NORMAL_WAL).unwrap();
+    let mut report = inspect_wal_with_options(
+        &wal,
+        Default::default(),
+        WalOptions {
+            timeline: true,
+            show_names: true,
+            resync: false,
+        },
+    )
+    .unwrap();
+    assert!(report.changes.is_none());
+    decode_changes(&wal, &mut report).unwrap();
+    assert_valid("wal-report", &serde_json::to_value(&report).unwrap());
+    for change in report.changes.as_ref().unwrap() {
+        assert!(change.flush_end <= report.last_good_flush.unwrap().end_offset);
+    }
+    let native = dir.path().join("input.duckdb");
+    fs::write(&native, NORMAL_DB).unwrap();
+    let options = duckdb_forensics::salvage::Options {
+        table: Some("fixture".into()),
+        columns: vec!["label".into()],
+        batch_rows: Some(1),
+        html: true,
+        ..Default::default()
+    };
+    let result = duckdb_forensics::salvage::run(
+        &native,
+        Some((None, &dir.path().join("out"))),
+        false,
+        false,
+        &options,
+    )
+    .unwrap();
+    assert_eq!(result.coverage.as_ref().unwrap().decoded, 2);
+    assert_valid("salvage", &serde_json::to_value(result).unwrap());
 }

@@ -14,6 +14,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 pub struct ColumnLayout {
     pub ty: u8,
+    pub decimal: Option<(u8, u8)>,
     pub segments: Vec<DataSegment>,
 }
 pub type Layouts = HashMap<(String, String), Vec<Vec<ColumnLayout>>>;
@@ -118,10 +119,11 @@ impl<'a> Pages<'a> {
         storage: Pointer,
         rows: u64,
         columns: &[Column<'_>],
-        schema: &str,
-        name: &str,
+        identity: (&str, &str),
+        salvage: bool,
         budget: usize,
     ) -> Result<MappedTable, &'static str> {
+        let (schema, name) = identity;
         let types: Vec<_> = columns.iter().map(|c| c.type_id).collect();
         let groups = self.read(storage, |bytes| row_groups(bytes, &types, rows))?;
         let group_rows = groups.iter().map(|g| g.count).collect();
@@ -132,8 +134,14 @@ impl<'a> Pages<'a> {
         for (group_id, g) in groups.into_iter().enumerate() {
             let mut cols = Vec::new();
             for (col, pointer) in columns.iter().zip(g.columns) {
+                // Each column starts at its own checked pointer. Only export mode
+                // may keep siblings when a column encoding is unrecognized.
                 let segments =
-                    self.read(pointer, |bytes| column_layout(bytes, col.type_id, g.count))?;
+                    match self.read(pointer, |bytes| column_layout(bytes, col.type_id, g.count)) {
+                        Ok(s) => s,
+                        Err("unsupported_storage_shape") if salvage => Vec::new(),
+                        Err(e) => return Err(e),
+                    };
                 self.layout_budget = self
                     .layout_budget
                     .checked_sub(segments.len())
@@ -175,6 +183,7 @@ impl<'a> Pages<'a> {
                 }
                 cols.push(ColumnLayout {
                     ty: col.type_id,
+                    decimal: col.decimal,
                     segments,
                 });
             }
@@ -210,12 +219,25 @@ impl NativeMap {
             *storage,
             *declared_rows,
             columns,
-            schema,
-            name,
-            256 - self.segments.len(),
+            (schema, name),
+            self.layouts.is_some(),
+            (if self.layouts.is_some() { 4096 } else { 256 }) - self.segments.len(),
         ) {
             Ok(table) => {
                 if let Some(layouts) = &mut self.layouts {
+                    let omitted = table
+                        .groups
+                        .iter()
+                        .flatten()
+                        .filter(|c| c.segments.is_empty())
+                        .count();
+                    if omitted > 0 {
+                        self.unknowns.push(Unknown{
+                            code:"native_columns_unmapped".into(),
+                            structure_path:format!("catalog.objects[{index}]"),
+                            reason:format!("{omitted} column streams have unsupported layouts. Block coverage is incomplete."),
+                        });
+                    }
                     layouts.insert((schema.to_string(), name.to_string()), table.groups);
                 }
                 self.segments.extend(table.segments);

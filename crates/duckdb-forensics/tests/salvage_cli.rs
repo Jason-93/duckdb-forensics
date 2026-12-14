@@ -156,3 +156,26 @@ fn replay_requires_matching_wal_and_engine_before_writing() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("final Flush"));
     assert!(!out.exists());
 }
+
+#[test]
+fn auto_strategy_requires_a_checkpoint_engine_and_fresh_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    fs::write(&db, DB).unwrap();
+    let out = tmp.path().join("out");
+    for args in [
+        vec!["--strategy", "auto"],
+        vec!["--strategy", "auto", "--native"],
+        vec!["--strategy", "auto", "--include-wal", "--duckdb", BIN],
+        vec!["--strategy", "invalid", "--duckdb", BIN],
+    ] {
+        let result = cli(&db)
+            .args(args)
+            .arg("--output-dir")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(!out.exists());
+    }
+}

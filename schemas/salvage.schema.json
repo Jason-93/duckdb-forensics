@@ -86,7 +86,8 @@
     "backend": {
       "enum": [
         "native_csv",
-        "duckdb_parquet"
+        "duckdb_parquet",
+        "auto"
       ]
     },
     "replay": {
@@ -108,8 +109,74 @@
         "snapshot_sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
+        },
+        "prefix_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "omitted_bytes": {
+          "$ref": "report-common.schema.json#/$defs/offset"
         }
       }
+    },
+    "engine_catalog": {
+      "enum": [
+        "complete",
+        "conflict",
+        "unavailable"
+      ]
+    },
+    "rebuilt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file",
+        "row_count",
+        "sha256"
+      ],
+      "properties": {
+        "file": {
+          "const": "recovered.duckdb"
+        },
+        "row_count": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "table",
+        "columns",
+        "row_group"
+      ],
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "table": {
+          "type": "string"
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "$ref": "report-common.schema.json#/$defs/offset"
+          },
+          "uniqueItems": true
+        },
+        "row_group": {
+          "$ref": "report-common.schema.json#/$defs/optionalOffset"
+        }
+      }
+    },
+    "coverage": {
+      "$ref": "#/$defs/coverage"
     }
   },
   "$defs": {
@@ -177,6 +244,28 @@
               "pattern": "^[0-9a-f]{64}$"
             }
           }
+        },
+        "engine_planned": {
+          "type": "boolean"
+        },
+        "coverage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "total",
+            "columns"
+          ],
+          "properties": {
+            "total": {
+              "$ref": "#/$defs/coverage"
+            },
+            "columns": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/coverage"
+              }
+            }
+          }
         }
       }
     },
@@ -225,6 +314,9 @@
             "$ref": "report-common.schema.json#/$defs/offset"
           },
           "uniqueItems": true
+        },
+        "visible_rows": {
+          "$ref": "report-common.schema.json#/$defs/offset"
         }
       }
     },
@@ -275,6 +367,12 @@
             "string",
             "null"
           ]
+        },
+        "engine_failure": {
+          "const": "copy_failed"
+        },
+        "resumed": {
+          "type": "boolean"
         }
       },
       "if": {
@@ -308,6 +406,43 @@
           "sha256": {
             "type": "null"
           }
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cells",
+        "verified",
+        "decoded",
+        "missing",
+        "resumed_parts",
+        "recovered_percent"
+      ],
+      "properties": {
+        "cells": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "verified": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "decoded": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "missing": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "resumed_parts": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "recovered_percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
         }
       }
     }

@@ -7,6 +7,7 @@
   "additionalProperties": false,
   "required": ["schema_version", "tool_version", "status", "input", "version", "encrypted", "version_header", "entries", "summary", "first_unparsed_offset", "first_checksum_mismatch_offset", "scan_stop_offset", "tail", "confirmed_flushes", "last_good_flush", "unterminated_data_after_last_flush", "checkpoint_marker", "coverage", "findings", "inferences", "unknowns"],
   "properties": {
+    "changes": {"type":"array","items":{"$ref":"#/$defs/change"}},
     "operation_counts": {"type": "object", "additionalProperties": {"$ref": "report-common.schema.json#/$defs/offset"}},
     "timeline": {"type": "array", "items": {"$ref": "#/$defs/group"}},
     "resync": {"$ref": "#/$defs/resync"},
@@ -37,6 +38,89 @@
     "report_limits": { "type": "array", "items": { "enum": ["entries", "confirmed_flushes", "findings", "unknowns"] }, "uniqueItems": true }
   },
   "$defs": {
+    "change": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "offset",
+        "flush_end",
+        "operation",
+        "table",
+        "status",
+        "column_path",
+        "type_ids",
+        "vectors"
+      ],
+      "properties": {
+        "offset": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "flush_end": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "operation": {
+          "enum": [
+            "insert_tuple",
+            "delete_tuple",
+            "update_tuple"
+          ]
+        },
+        "table": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "schema",
+                "table"
+              ],
+              "properties": {
+                "schema": {
+                  "type": "string"
+                },
+                "table": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "status": {
+          "enum": [
+            "decoded",
+            "limit",
+            "unsupported"
+          ]
+        },
+        "column_path": {
+          "type": "array",
+          "items": {
+            "$ref": "report-common.schema.json#/$defs/offset"
+          }
+        },
+        "type_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "report-common.schema.json#/$defs/offset"
+          }
+        },
+        "vectors": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        }
+      }
+    },
     "group": {
       "type": "object",
       "additionalProperties": false,
@@ -213,7 +297,7 @@
         "scanned_percent": { "type": "number", "minimum": 0, "maximum": 100 },
         "complete_frame_bytes": { "$ref": "report-common.schema.json#/$defs/offset" },
         "complete_frame_percent": { "type": "number", "minimum": 0, "maximum": 100 },
-        "payload_decoding": { "const": "wal_type_envelope_flush_and_checkpoint_only" }
+        "payload_decoding": { "enum": ["wal_type_envelope_flush_and_checkpoint_only","trusted_flush_dml_subset"] }
       }
     }
   }

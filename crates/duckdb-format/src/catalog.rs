@@ -6,6 +6,7 @@ pub mod storage;
 pub struct Column<'a> {
     pub name: &'a str,
     pub type_id: u8,
+    pub decimal: Option<(u8, u8)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -131,8 +132,25 @@ impl<'a> Reader<'a> {
             let name = self.name()?;
             self.expect(&[101, 0, 100, 0])?;
             let type_id = u8::try_from(self.number()?).map_err(|_| Stop::InvalidEncoding)?;
+            let decimal = if type_id == 21 {
+                self.expect(&[101, 0, 1, 100, 0, 2, 200, 0])?;
+                let width = self.number()?;
+                self.field(201)?;
+                let scale = self.number()?;
+                if !(1..=18).contains(&width) || scale > width {
+                    return Err(Stop::UnsupportedShape);
+                }
+                self.field(u16::MAX)?;
+                Some((width as u8, scale as u8))
+            } else {
+                None
+            };
             self.expect(&[255, 255, 103, 0, 0, 104, 0, 0, 255, 255])?;
-            columns.push(Column { name, type_id });
+            columns.push(Column {
+                name,
+                type_id,
+                decimal,
+            });
         }
         self.expect(&[255, 255, 255, 255, 101, 0, 100, 0])?;
         let page = self.number()?;

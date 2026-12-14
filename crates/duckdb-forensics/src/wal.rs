@@ -1076,6 +1076,92 @@ fn format_hex(value: u64) -> String {
     format!("0x{value:016x}")
 }
 
+/// Opt-in decoding only. Never use resync candidates or an unflushed suffix.
+pub fn decode_changes(path: &Path, report: &mut WalReport) -> Result<(), WalInspectError> {
+    use duckdb_report::wal::{GroupStatus, WalChange};
+    let fail = |source| WalInspectError::Io {
+        operation: "read change vectors",
+        offset: 0,
+        source,
+    };
+    let mut file = File::open(path).map_err(fail)?;
+    let mut events = Vec::new();
+    let mut bytes_left = 8 * 1024 * 1024u64;
+    let mut cells_left = 250_000usize;
+    let end = report.last_good_flush.map_or(0, |f| f.end_offset);
+    for g in report.timeline.iter().flatten() {
+        if g.end_offset > end || g.status != GroupStatus::Flushed {
+            break;
+        }
+        let mut table = None;
+        let entries = report
+            .entries
+            .get(g.first_entry as usize..=g.last_entry as usize)
+            .ok_or_else(|| fail(io::Error::other("invalid timeline interval")))?;
+        for e in entries {
+            if e.entry_type == "use_table" {
+                table = e.table_name.clone();
+                continue;
+            }
+            if !matches!(
+                e.entry_type.as_str(),
+                "insert_tuple" | "update_tuple" | "delete_tuple"
+            ) {
+                continue;
+            }
+            let mut event = WalChange {
+                offset: e.offset,
+                flush_end: g.end_offset,
+                operation: e.entry_type.clone(),
+                table: table.clone(),
+                status: "limit".into(),
+                column_path: vec![],
+                type_ids: vec![],
+                vectors: vec![],
+            };
+            if e.actual_length <= bytes_left.min(1024 * 1024) && cells_left > 0 {
+                bytes_left -= e.actual_length;
+                file.seek(SeekFrom::Start(e.payload_offset.unwrap_or(e.offset)))
+                    .map_err(fail)?;
+                let mut data = vec![0; e.actual_length as usize];
+                file.read_exact(&mut data).map_err(fail)?;
+                if e.stored_checksum.as_deref()
+                    != Some(format_hex(duckdb_format::duckdb_checksum(&data)).as_str())
+                {
+                    return Err(fail(io::Error::other("WAL changed during decoding")));
+                }
+                if let Some(chunk) = duckdb_format::wal::change::decode(&data) {
+                    let cells = chunk.vectors.iter().map(Vec::len).sum::<usize>();
+                    if cells <= cells_left {
+                        cells_left -= cells;
+                        event.status = "decoded".into();
+                        event.column_path = chunk.path;
+                        event.type_ids = chunk.types;
+                        event.vectors = chunk.vectors;
+                    }
+                } else {
+                    event.status = "unsupported".into();
+                }
+            }
+            events.push(event);
+        }
+    }
+    if !events.is_empty()
+        && report.input.sha256.as_ref()
+            != Some(&crate::oracle::stream_sha256(path).map_err(|e| fail(io::Error::other(e)))?)
+    {
+        return Err(fail(io::Error::other("WAL identity cannot be verified")));
+    }
+    report.coverage.payload_decoding = "trusted_flush_dml_subset".into();
+    for unknown in &mut report.unknowns {
+        if unknown.code == "business_payloads_not_decoded" {
+            unknown.reason="Entry statuses describe the framing pass. See changes for the separate, bounded DML decode pass.".into();
+        }
+    }
+    report.changes = Some(events);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

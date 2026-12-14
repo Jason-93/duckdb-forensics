@@ -321,6 +321,19 @@ fn real_crash_wal_matches_checkpoint_and_preserves_transaction_boundaries() {
     }
     let path = dir.path().join("test.duckdb.wal");
     let second = wal.confirmed_flushes[1].end_offset;
+    let changes = Command::new(binary())
+        .arg("wal")
+        .arg(&path)
+        .args(["--changes", "--format", "json"])
+        .output()
+        .unwrap();
+    let decoded: serde_json::Value = serde_json::from_slice(&changes.stdout).unwrap();
+    let events = &decoded["changes"];
+    assert_eq!(events[0]["vectors"], serde_json::json!([["1", "2"]]));
+    assert_eq!(events[1]["column_path"], serde_json::json!([0]));
+    assert_eq!(events[1]["vectors"], serde_json::json!([["3"], ["1"]]));
+    assert_eq!(events[2]["vectors"], serde_json::json!([["0"]]));
+    assert_eq!(events[1]["flush_end"], second);
     let workspace = tempfile::tempdir().unwrap();
     let experiment = || {
         duckdb_forensics::recover::recover_test(
@@ -375,7 +388,57 @@ fn real_crash_wal_matches_checkpoint_and_preserves_transaction_boundaries() {
     );
     assert_eq!(sha256(&db), main_hash);
     assert_eq!(fs::read(&path).unwrap(), bytes);
+    let through = |boundary: &str, out: &Path| {
+        Command::new(binary())
+            .arg("salvage")
+            .arg(&db)
+            .args(["--include-wal", "--through-flush", boundary, "--duckdb"])
+            .arg(&executable)
+            .arg("--output-dir")
+            .arg(out)
+            .arg("--rebuild")
+            .output()
+            .unwrap()
+    };
+    let first = results.path().join("first");
+    assert!(
+        through(&wal.confirmed_flushes[0].end_offset.to_string(), &first)
+            .status
+            .success()
+    );
+    assert_eq!(
+        salvage_sql(
+            &executable,
+            &first,
+            "recovered.duckdb",
+            "SELECT sum(i) FROM t"
+        ),
+        "3"
+    );
+    let invalid = results.path().join("bad");
+    assert_eq!(
+        through(&(second - 1).to_string(), &invalid).status.code(),
+        Some(2)
+    );
+    assert!(!invalid.exists());
     fs::write(&path, &bytes[..second as usize + 8]).unwrap();
+    let prefix = results.path().join("prefix");
+    let recovered = through("last", &prefix);
+    assert!(recovered.status.success(), "{recovered:?}");
+    assert_eq!(
+        salvage_sql(
+            &executable,
+            &prefix,
+            "recovered.duckdb",
+            "SELECT sum(i) FROM t"
+        ),
+        "4"
+    );
+    let v: serde_json::Value =
+        serde_json::from_slice(&fs::read(prefix.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(v["replay"]["omitted_bytes"], 8);
+    assert_eq!(v["replay"]["flush_end"], second);
+    assert_eq!(fs::read(&path).unwrap(), bytes[..second as usize + 8]);
     let blocked = results.path().join("damaged");
     assert!(duckdb_forensics::salvage::salvage_wal(&db, &executable, &blocked).is_err());
     assert!(!blocked.exists());
@@ -447,6 +510,19 @@ fn real_storage_targets_and_multiblock_catalog() {
             assert_eq!(report.database.status, VerifyStatus::Unsupported);
             assert!(catalog.objects.is_empty());
             assert_eq!(catalog.status, "unavailable");
+            let out = dir.path().join(format!("engine-{marker}"));
+            let export = export_manifest(&path, &exe, &out, 0);
+            assert_eq!(export["mapping"], "unavailable");
+            assert_eq!(export["tables"][0]["engine_planned"], true);
+            assert_eq!(
+                salvage_sql(
+                    &exe,
+                    &out,
+                    ":memory:",
+                    "SELECT sum(i) FROM 'part-0001.parquet'"
+                ),
+                "3"
+            );
         }
     }
     let mut sql = String::from(
@@ -611,6 +687,11 @@ esac"#,
             .all(|p| p["reason"] == "readback_mismatch" && p["file"].is_null())
     );
     assert_eq!(fs::read_dir(out).unwrap().count(), 1);
+    let dest = tmp.path().join("auto");
+    let report = duckdb_forensics::salvage::salvage_auto(&db, &exe, &dest).unwrap();
+    assert_eq!(report.status, "partial");
+    assert_eq!(report.tables[0].ranges[0].missing, Some(vec![0, 1]));
+    assert_eq!(fs::read_dir(dest).unwrap().count(), 1);
 }
 
 fn salvage_sql(exe: &Path, dir: &Path, db: &str, sql: &str) -> String {
@@ -699,6 +780,70 @@ fn salvage_real_damaged_column_keeps_intact_ids() {
             &out,
             ":memory:",
             "SELECT count(distinct id) FROM read_parquet('part-*.parquet',union_by_name=true) WHERE id=__salvage_rowid"
+        ),
+        "100000"
+    );
+
+    let mixed = tmp.path().join("auto");
+    let auto = duckdb_forensics::salvage::run(
+        &db,
+        Some((Some(&exe), &mixed)),
+        false,
+        true,
+        &duckdb_forensics::salvage::Options {
+            rebuild: true,
+            html: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(auto.rebuilt.as_ref().unwrap().row_count, 100000);
+    let expected = 100000 - first.count;
+    assert_eq!(
+        salvage_sql(
+            &exe,
+            &mixed,
+            "recovered.duckdb",
+            "SELECT count(distinct id),count(h),countif(h!=hash(id::BIGINT)),countif(id!=__salvage_rowid) FROM data"
+        ),
+        format!("100000,{expected},0,0")
+    );
+    assert_eq!(auto.coverage.as_ref().unwrap().missing, first.count);
+    assert!(
+        fs::read_to_string(mixed.join("report.html"))
+            .unwrap()
+            .contains("Affected blocks [1]")
+    );
+    let t = &auto.tables[0];
+    assert_eq!(auto.status, "partial");
+    assert_eq!(t.incomplete_rows, Some(first.count));
+    assert_eq!(t.ranges[0].missing, Some(vec![0]));
+    assert_eq!(t.ranges[1].missing, Some(vec![]));
+    let recovered = t.ranges[1]
+        .results
+        .iter()
+        .find(|p| p.columns == [0])
+        .unwrap();
+    assert_eq!(recovered.engine_failure.as_deref(), Some("copy_failed"));
+    assert_eq!(recovered.status, duckdb_report::salvage::State::Decoded);
+    let csv = recovered.file.as_ref().unwrap();
+    assert_eq!(
+        salvage_sql(
+            &exe,
+            &mixed,
+            ":memory:",
+            &format!(
+                "SELECT count(*),countif(value IS DISTINCT FROM hash(__salvage_rowid)) FROM read_csv('{csv}',columns={{'__salvage_rowid':'BIGINT','value':'UBIGINT'}},header=true)"
+            )
+        ),
+        format!("{},0", 100000 - first.count)
+    );
+    assert_eq!(
+        salvage_sql(
+            &exe,
+            &mixed,
+            ":memory:",
+            "SELECT count(distinct id) FROM 'part-*.parquet' WHERE id=__salvage_rowid"
         ),
         "100000"
     );
@@ -841,4 +986,247 @@ fn native_packed_and_string_rows_match_live_data() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "requires DUCKDB_V2_0_0"]
+fn auto_exports_business_tables_with_exact_multiset_readback() {
+    let exe = fs::canonicalize(std::env::var_os("DUCKDB_V2_0_0").unwrap()).unwrap();
+    for (case, column) in [
+        ("base", ""),
+        ("date", ",DATE '2024-01-01' + i::INT d"),
+        (
+            "timestamp",
+            ",timestamp '2024-01-01' + i * interval 1 second ts",
+        ),
+        ("decimal", ",(i/10)::decimal(12,2) price"),
+        ("double", ",(i/10)::double price"),
+        ("boolean", ",i%2=0 flag"),
+        ("primary_key", ""),
+        ("long_text", ",repeat('ab',40000)||i s"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("db.duckdb");
+        let dest = tmp.path().join("parts");
+        let sql = if case == "primary_key" {
+            "CREATE TABLE orders(id INT PRIMARY KEY,label VARCHAR); INSERT INTO orders SELECT i, 'abc'||i FROM range(100)t(i); CHECKPOINT;".into()
+        } else {
+            format!(
+                "CREATE TABLE orders AS SELECT i::int id, 'abc'||i label {column} FROM range(100)t(i); CHECKPOINT;"
+            )
+        };
+        salvage_sql(&exe, tmp.path(), "db.duckdb", &sql);
+        let before = sha256(&db);
+        let result = Command::new(binary())
+            .arg("salvage")
+            .arg(&db)
+            .args(["--strategy", "auto", "--duckdb"])
+            .arg(&exe)
+            .arg("--output-dir")
+            .arg(&dest)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{case}: {result:?}");
+        assert_eq!(sha256(&db), before);
+        let v: serde_json::Value =
+            serde_json::from_slice(&fs::read(dest.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(v["status"], "verified_checkpoint", "{case}");
+        assert_eq!(v["tables"][0]["incomplete_rows"], 0);
+        if case == "primary_key" {
+            assert_eq!(v["engine_catalog"], "complete");
+            assert_eq!(v["tables"][0]["engine_planned"], true);
+        }
+        let diff = salvage_sql(
+            &exe,
+            tmp.path(),
+            "db.duckdb",
+            "WITH recovered AS (SELECT * EXCLUDE(__salvage_rowid) FROM 'parts/part-*.parquet') SELECT count(*) FROM ((SELECT * FROM orders EXCEPT ALL SELECT * FROM recovered) UNION ALL (SELECT * FROM recovered EXCEPT ALL SELECT * FROM orders));",
+        );
+        assert_eq!(diff, "0", "{case}");
+        if case == "long_text" {
+            let native =
+                duckdb_forensics::salvage::salvage_native(&db, &tmp.path().join("native")).unwrap();
+            assert_eq!(native.tables[0].ranges[0].missing, Some(vec![2]));
+            assert_eq!(native.tables[0].rows.as_ref().unwrap().row_count, 100);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires DUCKDB_V2_0_0"]
+fn native_scalar_types_preserve_scale_epoch_and_nulls() {
+    let exe = fs::canonicalize(std::env::var_os("DUCKDB_V2_0_0").unwrap()).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("db.duckdb");
+    salvage_sql(
+        &exe,
+        tmp.path(),
+        "db.duckdb",
+        "SET force_compression='uncompressed'; CREATE TABLE t AS SELECT i%2=0 flag, DATE '2000-02-28'+i::int d,TIMESTAMP '1969-12-31 23:59:59.999999'+i*INTERVAL 1 MICROSECOND ts, ((i-2)/10)::DECIMAL(12,2) price, (i/2)::FLOAT f, CASE WHEN i>0 THEN (i/4)::DOUBLE END x FROM range(100)t(i); CHECKPOINT;",
+    );
+    let dest = tmp.path().join("native");
+    let report = duckdb_forensics::salvage::salvage_native(&db, &dest).unwrap();
+    assert_eq!(report.status, "decoded_checkpoint", "{report:?}");
+    let text = fs::read_to_string(dest.join("rows-0000.jsonl")).unwrap();
+    let rows = text
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 100);
+    assert_eq!(
+        rows[0]["values"],
+        serde_json::json!({"0":true,"1":"2000-02-28","2":"1969-12-31 23:59:59.999999","3":"-0.20","4":0.0,"5":null})
+    );
+    assert_eq!(
+        rows[1]["values"],
+        serde_json::json!({"0":false,"1":"2000-02-29","2":"1970-01-01 00:00:00.000000","3":"-0.10","4":0.5,"5":0.25})
+    );
+}
+
+#[test]
+#[ignore = "requires DUCKDB_V2_0_0"]
+fn engine_discovers_quoted_table_and_excludes_views() {
+    let exe = fs::canonicalize(std::env::var_os("DUCKDB_V2_0_0").unwrap()).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("db.duckdb");
+    salvage_sql(
+        &exe,
+        tmp.path(),
+        "db.duckdb",
+        r#"CREATE TABLE "订,单"("q""id" INT UNIQUE); INSERT INTO "订,单" VALUES (1),(2),(3); CHECKPOINT; DELETE FROM "订,单" WHERE "q""id"=2; CREATE VIEW v AS SELECT * FROM "订,单"; CHECKPOINT;"#,
+    );
+    let out = tmp.path().join("out");
+    let result = export_manifest(&db, &exe, &out, 0);
+    assert_eq!(result["tables"].as_array().unwrap().len(), 1);
+    assert_eq!(result["tables"][0]["name"], "订,单");
+    assert_eq!(result["tables"][0]["declared_rows"], 2);
+    assert_eq!(
+        salvage_sql(
+            &exe,
+            &out,
+            ":memory:",
+            r#"SELECT sum("q""id") FROM 'part-0001.parquet'"#
+        ),
+        "4"
+    );
+}
+
+#[test]
+#[ignore = "requires DUCKDB_V2_0_0"]
+fn resumable_batches_revalidate_cached_parts_and_respect_selection() {
+    let exe = fs::canonicalize(std::env::var_os("DUCKDB_V2_0_0").unwrap()).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("db.duckdb");
+    salvage_sql(
+        &exe,
+        tmp.path(),
+        "db.duckdb",
+        r#"CREATE SCHEMA sales; CREATE TABLE sales."t<em>" AS SELECT i::INT id,'secret'||i s FROM range(100)t(i); CHECKPOINT;"#,
+    );
+    let cache = tmp.path().join("cache");
+    let before = sha256(&db);
+    let run = |name: &str, limit: &str, exit: i32| {
+        let out = tmp.path().join(name);
+        let result = Command::new(binary())
+            .arg("salvage")
+            .arg(&db)
+            .args([
+                "--schema",
+                "sales",
+                "--table",
+                "t<em>",
+                "--column",
+                "id",
+                "--row-group",
+                "0",
+                "--batch-rows",
+                "40",
+                "--max-parts",
+                limit,
+                "--resume-dir",
+            ])
+            .arg(&cache)
+            .arg("--output-dir")
+            .arg(&out)
+            .arg("--duckdb")
+            .arg(&exe)
+            .args(["--rebuild", "--html", "--format", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(exit), "{result:?}");
+        let v: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(v["coverage"]["cells"], 100);
+        let html = fs::read_to_string(out.join("report.html")).unwrap();
+        assert!(html.contains("t&lt;em&gt;"));
+        assert!(!html.contains("t<em>") && !html.contains("secret0"));
+        assert_eq!(before, sha256(&db));
+        v
+    };
+    let first = run("initial", "1", 1);
+    assert_eq!(first["coverage"]["missing"], 60);
+    let second = run("continued", "2", 0);
+    assert_eq!(second["coverage"]["resumed_parts"], 1);
+    assert_eq!(second["coverage"]["verified"], 100);
+    assert_eq!(second["rebuilt"]["row_count"], 100);
+    assert_eq!(
+        salvage_sql(
+            &exe,
+            &tmp.path().join("continued"),
+            "recovered.duckdb",
+            r#"SELECT count(*),sum(id) FROM sales."t<em>""#
+        ),
+        "100,4950"
+    );
+    let full = run("cached", "1", 0);
+    assert_eq!(full["coverage"]["resumed_parts"], 3);
+    let entry = fs::read_dir(&cache)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(entry.join("data.parquet"), b"damaged").unwrap();
+    let tampered = run("tampered", "3", 1);
+    assert!(tampered.to_string().contains("resume_integrity_failed"));
+    assert_eq!(tampered["coverage"]["resumed_parts"], 2);
+}
+
+#[test]
+#[ignore = "requires DUCKDB_V2_0_0"]
+fn native_batches_exceed_legacy_part_limit_and_preserve_row_ids() {
+    let exe = fs::canonicalize(std::env::var_os("DUCKDB_V2_0_0").unwrap()).unwrap();
+    let tmp = TempDir::new().unwrap();
+    salvage_sql(
+        &exe,
+        tmp.path(),
+        "db.duckdb",
+        "SET threads=1; CREATE TABLE t AS SELECT i::BIGINT id FROM range(130000)t(i); CHECKPOINT;",
+    );
+    let out = tmp.path().join("native");
+    let options = duckdb_forensics::salvage::Options {
+        table: Some("t".into()),
+        row_group: Some(1),
+        batch_rows: Some(25),
+        max_parts: Some(500),
+        ..Default::default()
+    };
+    let report = duckdb_forensics::salvage::run(
+        &tmp.path().join("db.duckdb"),
+        Some((None, &out)),
+        false,
+        false,
+        &options,
+    )
+    .unwrap();
+    assert_eq!(report.status, "decoded_checkpoint");
+    assert!(report.tables[0].ranges.len() > 256);
+    let rows = fs::read_to_string(out.join("rows-0000.jsonl")).unwrap();
+    for line in rows.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(row["rowid"], row["values"]["0"]);
+    }
+    assert_eq!(
+        report.coverage.unwrap().decoded,
+        rows.lines().count() as u64
+    );
 }

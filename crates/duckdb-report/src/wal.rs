@@ -214,7 +214,21 @@ pub struct ResyncReport {
     pub candidates: Vec<CandidateFrame>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WalChange {
+    pub offset: u64,
+    pub flush_end: u64,
+    pub operation: String,
+    pub table: Option<TableName>,
+    pub status: String,
+    pub column_path: Vec<u64>,
+    pub type_ids: Vec<u8>,
+    pub vectors: Vec<Vec<Option<String>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WalReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Vec<WalChange>>,
     #[serde(default)]
     pub operation_counts: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -266,6 +280,7 @@ impl WalReport {
             entries: Vec::new(),
             operation_counts: BTreeMap::new(),
             timeline: None,
+            changes: None,
             resync: None,
             summary: WalSummary::default(),
             first_unparsed_offset: None,
@@ -441,6 +456,16 @@ pub fn render_wal_text(report: &WalReport) -> String {
 
     for (kind, count) in &report.operation_counts {
         let _ = writeln!(output, "  {kind}: {count}");
+    }
+    if let Some(changes) = &report.changes {
+        output.push_str("\nNative changes in retained, trusted Flush groups (sensitive)\n");
+        for change in changes {
+            let _ = writeln!(
+                output,
+                "{}",
+                serde_json::to_string(change).expect("serializable change")
+            );
+        }
     }
     if let Some(groups) = &report.timeline {
         let _ = writeln!(

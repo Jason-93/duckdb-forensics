@@ -6,7 +6,26 @@ A read-only, offline crash-site inspector for DuckDB database and WAL files. It 
 
 The parser is implemented in Rust without `duckdb-rs`, DuckDB C++, or `unsafe` code. It never opens the evidence through DuckDB.
 
-## 0.2 workflows
+## 0.6.0 recovery workflow
+
+Work on static evidence in isolation. Supply a trusted DuckDB v2.0.0 CLI separately. Keep the cache, reports and exports private.
+
+```sh
+duckdb-forensics salvage evidence.duckdb --strategy auto --duckdb /path/to/duckdb \
+  --table orders --column id --column label --batch-rows 50000 \
+  --resume-dir ./private-cache --output-dir ./attempt-01 --rebuild --html
+
+duckdb-forensics wal evidence.duckdb.wal --changes --format json
+duckdb-forensics salvage evidence.duckdb --include-wal --through-flush last \
+  --duckdb /path/to/duckdb --output-dir ./snapshot --html --rebuild
+```
+
+- **Select and resume.** Use exact names with `--table`, optional `--schema` (default `main`) and repeated `--column`. A zero-based `--row-group` requires a physical mapping. Batching requires contiguous row IDs. To resume, repeat the first command with the same private cache and a fresh output directory. Only verified Parquet parts are cached. Reuse checks the file digest and repeats source and readback checks. New attempts default to 256 per backend (`--max-parts`, maximum 4096). Adjust `--max-cells` for native decoding and `--max-copy-bytes` for the main snapshot.
+- **Inspect changes.** `--changes` enables the timeline and reveals names and values from supported flat INSERT, UPDATE and DELETE records within the retained, continuously verified Flush prefix. Unsupported or omitted entries limit coverage. Protect this output as business data.
+- **Choose a snapshot.** With a matching pair, `--through-flush` takes the exact exclusive end offset of a trusted Flush or `last`. Only the temporary copy uses that prefix. Inspect `replay.omitted_bytes` for excluded data. Without this option, WAL replay requires a clean final Flush at EOF.
+- **Check results.** Open `report.html` offline to filter tables and inspect missing ranges. Coverage counts selected cells in discovered tables. `--rebuild` needs readable source types and writes a data-only `recovered.duckdb` checked on reopen. Partial tables retain `__salvage_rowid`. Fully missing rows are omitted. Use `manifest.json` → `ranges[].missing` to distinguish missing cells filled with NULL from original NULLs. Constraints, indexes, defaults and views are omitted.
+
+## Diagnostics and recovery experiments
 
 ```sh
 duckdb-forensics wal evidence.duckdb.wal --timeline --show-names
@@ -36,11 +55,24 @@ duckdb-forensics salvage evidence.duckdb --duckdb /path/to/duckdb --output-dir .
 
 The first command prints a plan with schema, table and column names. It requires no engine and writes no files. Within each row group, damaged data or validity segments split the plan into half-open row ranges. Column indices refer to the zero-based table `columns` array. A shared block can exclude several columns. Check skip reasons and catalog coverage for missing tables.
 
-The second command requires a trusted DuckDB v2.0.0 CLI and a fresh output directory. Use static evidence in an isolated environment and protect the exported data. **The main-file copy excludes the WAL.** Later inserts and updates may be missing and later deletes may still appear. Limits are 16 GiB per snapshot, 30 seconds per process and 256 export attempts including individual column retries after a failed combined read. DuckDB can access damaged blocks outside a requested range.
+The second command requires a trusted DuckDB v2.0.0 CLI and a fresh output directory. Use static evidence in an isolated environment and protect the exported data. **The main-file copy excludes the WAL.** Later inserts and updates may be missing and later deletes may still appear. Limits are 16 GiB per snapshot, 30 seconds per process and by default 256 export attempts including individual column retries after a failed combined read. DuckDB can access damaged blocks outside a requested range.
 
 The [manifest.json contract](schemas/salvage.schema.json) lists Parquet files and SHA-256 digests for verified parts. Align columns within the same table and snapshot using `__salvage_rowid`. The source and readback must agree on row count, distinct row IDs, ID bounds and an XOR of row hashes. These checks cannot establish logical correctness. Per-table `incomplete_rows` is null during planning and counts declared rows missing any column after export. It does not establish permanent loss.
 
 Exit 0 indicates a completed plan or verified checkpoint export. Partial exports exit 1 and retain verified parts. The global `--fail-on corruption` flag also yields 1 on corruption. Usage or operational errors exit 2. Treat outputs without a manifest as incomplete.
+
+### Automatic checkpoint salvage
+
+```sh
+duckdb-forensics salvage evidence.duckdb --strategy auto --duckdb /path/to/duckdb --output-dir ./rescued-auto
+```
+
+With `--duckdb` the default strategy is `engine`. Both engine strategies supplement incomplete native catalogs or mappings by enumerating base tables on the read-only copy. This covers primary keys, unique constraints and unsupported storage layouts. The tool checks table and column counts and column order, skips conflicts and preserves known block exclusions. Inventory limits are 256 tables, 16,384 columns and 64 KiB of CLI output.
+
+`--strategy auto` retries individual failed COPY operations with native CSV decoding when a checkpoint layout exists. It preserves readback mismatches, timeouts and known exclusions. It requires a trusted DuckDB v2.0.0 CLI and conflicts with `--include-wal` and `--native`. Auto emits parts and a manifest. Join parts within a table by `__salvage_rowid`.
+
+- `engine_catalog` gives the inventory outcome. For `engine_planned` tables, group 0 denotes a logical interval. The `visible_rows` count excludes deleted row IDs. On scan failure, `incomplete_rows` is null and the row count is unknown.
+- Verified Parquet and decoded CSV retain distinct statuses. `engine_failure` identifies the trigger for a native retry. Complete exports using native data receive `decoded_checkpoint`. Missing coverage gives `partial` and exit 1.
 
 ### Include committed WAL changes
 
@@ -48,11 +80,11 @@ Exit 0 indicates a completed plan or verified checkpoint export. Partial exports
 duckdb-forensics salvage evidence.duckdb --include-wal --duckdb /path/to/duckdb --output-dir ./replayed
 ```
 
-This requires a matching database identifier and checkpoint iteration, a complete WAL v2 scan and a trusted final Flush ending exactly at EOF. Failure stops the operation without truncation or automatic fallback. Use a trusted v2.0.0 CLI in isolation. Allow space for both inputs (up to 16 GiB each), a rebuilt database and the exports.
+Without `--through-flush`, this requires a matching database identifier and checkpoint iteration, a complete WAL v2 scan and a trusted final Flush ending exactly at EOF. Failure stops the operation without truncation or automatic fallback. Use a trusted v2.0.0 CLI in isolation. Allow space for both inputs (up to 16 GiB each), a rebuilt database and the exports.
 
 DuckDB opens a read-only copy of the pair and copies the visible state after replay into a fresh database. The tool remaps that snapshot and exports Parquet. Insert, update and delete effects are reflected in the snapshot. Row IDs apply only within this new snapshot. The manifest records WAL and rebuilt database hashes and the Flush end offset under `replay`. Status `verified_replay` refers to export readback from the rebuilt snapshot. If materialization fails, try checkpoint salvage separately. This option conflicts with `--native`.
 
-### Native integer and string export with row reconstruction
+### Native scalar export with row reconstruction
 
 ```sh
 duckdb-forensics salvage evidence.duckdb --native --output-dir ./rescued-csv
@@ -60,11 +92,13 @@ duckdb-forensics salvage evidence.duckdb --native --output-dir ./rescued-csv
 
 When a DuckDB scan hits a damaged block outside a requested interval, try this independent Rust reader on static evidence. It requires a fresh output directory and no executable. Protect the sensitive CSV files. The same checkpoint-only scope and 16 GiB snapshot limit apply. Supported signed and unsigned 8/16/32/64-bit integers include uncompressed, constant, a subset of RLE and BitPacking modes 3, 4 and 5. VARCHAR includes inline uncompressed strings and selected DICT_FSST layouts with raw or compressed dictionaries. Check the manifest for unsupported layouts, external overflow strings and validity errors.
 
+Native decoding also supports BOOLEAN, DATE, microsecond TIMESTAMP, DECIMAL with up to 18 digits and finite constant or uncompressed FLOAT and DOUBLE. Years must fall in 0001–9999. JSONL stores temporal and fixed-point values as strings. Use DuckDB for ALP floats and ZSTD text. When group boundaries and independent column pointers are verified, an unsupported encoding can be isolated to its column.
+
 Each file covers one column interval. Join by table, manifest column index and `__salvage_rowid`. Empty `value` fields represent SQL NULL. Missing parts have unknown values. Preserve large integers as text when importing into applications with limited precision. The `decoded` status indicates native decoding without independent engine verification. Complete coverage yields `decoded_checkpoint`, partial coverage yields `partial` and exit 1.
 
 Tables with decoded cells also produce `rows-*.jsonl`. Each record carries a row ID and a map keyed by column index. In `{"rowid":7,"values":{"0":42,"2":null}}`, column 1 is unavailable and column 2 is SQL NULL. Rows without any recovered columns are omitted. Check `ranges[].missing` in the manifest. CSV quotes empty strings and leaves NULL unquoted. Import untrusted text literally to avoid spreadsheet formula evaluation.
 
-Native exports allow up to 64 MiB of decoded text and two million assembled cells per interval. Limits are 256 attempts, 4,096 data block reads, 16 million attempted cells and 1,048,576 rows per interval. Native mapping allows up to 16,384 data and validity segments including constants.
+Native exports allow up to 64 MiB of decoded text and two million assembled cells per interval. Default limits are 256 attempts, 4,096 data block reads, 16 million attempted cells and 1,048,576 rows per interval. Native mapping allows up to 16,384 data and validity segments including constants.
 
 ## Supported scope
 
@@ -91,7 +125,7 @@ For `wal`, the supported scope is narrower:
 - Streaming Entry checksums, declared/actual lengths, structural error offsets, and zero/nonzero tail evidence.
 - Source-defined WALType envelopes, exact empty WAL_FLUSH objects, and reliably decoded Checkpoint Markers.
 - Confirmed Flush positions and a separate continuously verified `last_good_flush`.
-- No business Payload output: ordinary Insert/Update/Catalog Payloads remain `not_decoded`.
+- Default framing pass only: ordinary Insert/Update/Catalog Payloads remain `not_decoded`.
 
 WAL v1, encrypted WAL v3, and unknown WAL versions return `unsupported_wal_version`; they are never forced through the v2 parser.
 
@@ -103,7 +137,7 @@ Encrypted database files are identified from the Main Header. Their encrypted Da
 |---|---|---|
 | Main Header, Database Headers, checked geometry | Supported for DuckDB v2.0.0 / storage 69 | Official fixture, deterministic damage Corpus, proptest, exact checksum tests |
 | Plaintext Block checksums and bounded metadata chains | Supported for the default eight-byte header layout | Full/default scans, short reads, cycles, bounds, sparse-file and resource-limit tests |
-| Unencrypted WAL v2 framing, Flush and Checkpoint envelopes | Supported; business Payloads remain undecoded | Independent manifests, arbitrary bytes/lengths, exact JSON round trips |
+| Unencrypted WAL v2 framing, Flush and Checkpoint envelopes | Supported with optional DML subset via `--changes` | Independent manifests, arbitrary bytes/lengths, exact JSON round trips |
 | `recover-plan` candidate actions | Experimental, advisory only | Tested as data suggestions, never executed or claimed lossless |
 | Official DuckDB Oracle | Experimental auxiliary evidence | Mock process tests are required; a real engine run requires explicit `DUCKDB_V2_0_0` |
 | Other DuckDB versions, encryption, big-endian/alternate layouts | Unsupported | Reported as `unsupported` or `unknown`, never guessed |
@@ -112,7 +146,7 @@ Linux, macOS and Windows are built and tested by the CI matrix. A local run on o
 
 ## Non-goals
 
-The offline Rust parser does not support DuckDB v1.x main files, WAL v1/v3 framing, encrypted-content decoding, big-endian files, alternate block-header sizes, DuckLake, Parquet, MotherDuck, full Catalog deserialization, free-list payload decoding, full Row Group semantics, general-purpose column decompression, full row recovery, WAL replay, automatic repair, checkpointing, truncation, or replacement database generation. Recovery plans are advisory only; only the separate experimental recover-test command can shorten a disposable WAL copy.
+The offline Rust parser does not support DuckDB v1.x main files, WAL v1/v3 framing, encrypted-content decoding, big-endian files, alternate block-header sizes, DuckLake, Parquet, MotherDuck, full Catalog deserialization, free-list payload decoding, full Row Group semantics, general-purpose column decompression, full row recovery, WAL replay, automatic repair, checkpointing, truncation, or replacement database generation. Recovery plans are advisory only. Both recover-test and explicit prefix salvage can shorten disposable WAL copies.
 
 A passing report is not a claim that the database is healthy or that DuckDB can open it. See [FORMAT_NOTES.md](FORMAT_NOTES.md) for source-backed layout details and unchecked areas.
 
@@ -150,7 +184,7 @@ The inspection JSON contract is documented in [`schemas/inspection-report.schema
 ## Inspect a WAL without replay
 
 ```sh
-duckdb-forensics wal <WAL_PATH> [--timeline [--show-names]] [--resync] [--format text|json] [--output PATH]
+duckdb-forensics wal <WAL_PATH> [--timeline [--show-names]] [--changes] [--resync] [--format text|json] [--output PATH]
 ```
 
 Examples:
@@ -210,7 +244,7 @@ WAL JSON independently uses schema version `1` and reports version/encryption st
 
 `last_good_flush` requires a continuously complete, checksum-valid, type-validated prefix ending in an exact WAL_FLUSH. It is not necessarily the last commit acknowledged by the application and is not a safe recovery point. `confirmed_flushes` can additionally contain later physically valid Flush objects after an earlier error; they do not restore continuity. Checksum mismatch alone does not prove torn write, and a zero-filled tail is only evidence.
 
-Verify JSON independently uses schema version `1` and adds selected-header details, bounded block anomalies, metadata-chain termination/capacity/cycle status, trailing-data classification, and explicit integrity coverage. Recovery-plan JSON independently uses schema version `1`; its candidate actions are data objects, not executable instructions. All six report contracts, including `inspect`, are validated in tests.
+Verify JSON independently uses schema version `1` and adds selected-header details, bounded block anomalies, metadata-chain termination/capacity/cycle status, trailing-data classification, and explicit integrity coverage. Recovery-plan JSON independently uses schema version `1`; its candidate actions are data objects, not executable instructions. All report contracts, including `inspect`, are validated in tests.
 
 Stable main-file finding codes include `invalid_magic`, `checksum_mismatch`, `truncated_file`, `unsupported_storage_version`, `unsupported_encryption`, `invalid_block_alloc_size`, `invalid_block_count`, `invalid_metadata_pointer`, `invalid_block_reference`, `geometry_overflow`, `no_valid_database_header`, and `limit_reached`.
 
