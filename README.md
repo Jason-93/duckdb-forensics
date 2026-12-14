@@ -27,6 +27,21 @@ duckdb-forensics recover-test ./evidence --duckdb /path/to/duckdb --workspace ./
 - [Recovery experiments](schemas/recovery-experiment.schema.json) require one top-level database, a trusted v2.0.0 CLI and a workspace outside the evidence directory. They compare disposable copies with the WAL, without it and, only when eligible, with the copied WAL shortened to the candidate offset. Conflicting pairs are excluded. The paired trial can include unknown identity, so check `wal_pairing`. Each scan aggregates base-table counts and evaluates column hashes. A null count means no conclusive scan. Row counts alone cannot rank results. Originals are rehashed, and temporary trials are removed on normal return. Process diagnostics can include sensitive metadata.
 - Default copy budget is 16 GiB per scenario (`--max-copy-bytes`). Each engine call has a 30 s timeout. Aggregate scans use a 512 MB DuckDB memory setting, 256 MB spill setting, two threads and at most 256 base tables. These settings do not sandbox a native executable. Use trusted binaries and isolate untrusted evidence.
 
+## Experimental checkpoint salvage
+
+```sh
+duckdb-forensics salvage evidence.duckdb --format json
+duckdb-forensics salvage evidence.duckdb --duckdb /path/to/duckdb --output-dir ./rescued
+```
+
+The first command prints a plan with schema, table and column names. It requires no engine and writes no files. Within each row group, damaged data or validity segments split the plan into half-open row ranges. Column indices refer to the zero-based table `columns` array. A shared block can exclude several columns. Check skip reasons and catalog coverage for missing tables.
+
+The second command requires a trusted DuckDB v2.0.0 CLI and a fresh output directory. Use static evidence in an isolated environment and protect the exported data. **The main-file copy excludes the WAL.** Later inserts and updates may be missing and later deletes may still appear. Limits are 16 GiB per snapshot, 30 seconds per process and 256 export attempts including individual column retries after a failed combined read. DuckDB can access damaged blocks outside a requested range.
+
+The [manifest.json contract](schemas/salvage.schema.json) lists Parquet files and SHA-256 digests for verified parts. Align columns within the same table and snapshot using `__salvage_rowid`. The source and readback must agree on row count, distinct row IDs, ID bounds and an XOR of row hashes. These checks cannot establish logical correctness. Per-table `incomplete_rows` is null during planning and counts declared rows missing any column after export. It does not establish permanent loss.
+
+Exit 0 indicates a completed plan or verified checkpoint export. Partial exports exit 1 and retain verified parts. The global `--fail-on corruption` flag also yields 1 on corruption. Usage or operational errors exit 2. Treat outputs without a manifest as incomplete.
+
 ## Supported scope
 
 - Official DuckDB **v2.0.0** native single-file `.duckdb` databases.

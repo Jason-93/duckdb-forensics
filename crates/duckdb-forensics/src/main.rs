@@ -38,6 +38,18 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Plan checkpoint salvage or export verified Parquet parts from a copy
+    Salvage {
+        db_path: PathBuf,
+        /// Trusted DuckDB v2.0.0 executable for opt-in export
+        #[arg(long, requires = "output_dir")]
+        duckdb: Option<PathBuf>,
+        /// New private directory for the manifest and recovered data
+        #[arg(long, requires = "duckdb")]
+        output_dir: Option<PathBuf>,
+        #[arg(long,value_enum,default_value_t=OutputFormat::Text)]
+        format: OutputFormat,
+    },
     #[command(
         about = "Scan all blocks and the exact companion WAL, with optional checkpoint mapping"
     )]
@@ -163,6 +175,7 @@ enum OutputFormat {
 
 #[derive(Debug)]
 enum AppError {
+    Salvage(io::Error),
     Inspect(InspectError),
     WalInspect(WalInspectError),
     Verify(VerifyError),
@@ -175,6 +188,7 @@ enum AppError {
 impl Display for AppError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Salvage(error) => write!(formatter, "salvage failed: {error}"),
             Self::Inspect(error) => Display::fmt(error, formatter),
             Self::WalInspect(error) => Display::fmt(error, formatter),
             Self::Verify(error) => Display::fmt(error, formatter),
@@ -211,6 +225,32 @@ fn run(cli: Cli) -> Result<ExitCode, AppError> {
         }
     };
     match cli.command {
+        Command::Salvage {
+            db_path,
+            duckdb,
+            output_dir,
+            format,
+        } => {
+            let report = duckdb_forensics::salvage::salvage(
+                &db_path,
+                duckdb.as_deref().zip(output_dir.as_deref()),
+            )
+            .map_err(AppError::Salvage)?;
+            let rendered = match format {
+                OutputFormat::Text => report.text(),
+                OutputFormat::Json => {
+                    serde_json::to_string_pretty(&report).map_err(AppError::Serialize)? + "\n"
+                }
+            };
+            io::stdout()
+                .write_all(rendered.as_bytes())
+                .map_err(AppError::Stdout)?;
+            Ok(if report.status == "partial" {
+                ExitCode::FAILURE
+            } else {
+                exit_code(&report.findings)
+            })
+        }
         Command::Diagnose {
             db_path,
             format,

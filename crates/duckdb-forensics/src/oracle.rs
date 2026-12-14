@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_OUTPUT_LIMIT: usize = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-const INIT_SQL: &str =
+pub(crate) const INIT_SQL: &str =
     "SET autoinstall_known_extensions=false;\nSET autoload_known_extensions=false;\n";
 
 #[derive(Debug, Clone, Copy)]
@@ -352,7 +352,7 @@ fn sql_string(path: &Path) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute(
+pub(crate) fn execute(
     purpose: &str,
     executable: &Path,
     args: &[String],
@@ -522,7 +522,7 @@ fn snapshot_capture(
     }
 }
 
-fn stream_sha256(path: &Path) -> Result<String, OracleError> {
+pub(crate) fn stream_sha256(path: &Path) -> Result<String, OracleError> {
     let mut file = File::open(path).map_err(|source| OracleError::Hash {
         path: path.to_path_buf(),
         source,

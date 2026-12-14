@@ -1,0 +1,249 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/duckdb-forensics/salvage.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "tool_version",
+    "status",
+    "scope",
+    "input_sha256",
+    "wal_present",
+    "catalog_status",
+    "mapping",
+    "engine_version",
+    "tables",
+    "findings",
+    "unknowns"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1"
+    },
+    "tool_version": {
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "plan",
+        "partial",
+        "verified_checkpoint"
+      ]
+    },
+    "scope": {
+      "const": "checkpoint_only"
+    },
+    "input_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "wal_present": {
+      "type": "boolean"
+    },
+    "catalog_status": {
+      "type": "string"
+    },
+    "mapping": {
+      "enum": [
+        "native_checkpoint",
+        "native_partial",
+        "unavailable"
+      ]
+    },
+    "engine_version": {
+      "enum": [
+        "v2.0.0",
+        null
+      ]
+    },
+    "tables": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/table"
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "report-common.schema.json#/$defs/finding"
+      }
+    },
+    "unknowns": {
+      "type": "array",
+      "items": {
+        "$ref": "report-common.schema.json#/$defs/unknown"
+      }
+    }
+  },
+  "$defs": {
+    "table": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "name",
+        "declared_rows",
+        "incomplete_rows",
+        "columns",
+        "skipped_reason",
+        "ranges"
+      ],
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "declared_rows": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "incomplete_rows": {
+          "$ref": "report-common.schema.json#/$defs/optionalOffset"
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "skipped_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ranges": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/range"
+          }
+        }
+      }
+    },
+    "range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "group",
+        "start",
+        "end",
+        "affected_blocks",
+        "excluded",
+        "results"
+      ],
+      "properties": {
+        "group": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "start": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "end": {
+          "$ref": "report-common.schema.json#/$defs/offset"
+        },
+        "affected_blocks": {
+          "type": "array",
+          "items": {
+            "$ref": "report-common.schema.json#/$defs/offset"
+          }
+        },
+        "excluded": {
+          "type": "array",
+          "items": {
+            "$ref": "report-common.schema.json#/$defs/offset"
+          }
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/projection"
+          }
+        }
+      }
+    },
+    "projection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "columns",
+        "status",
+        "file",
+        "sha256",
+        "reason"
+      ],
+      "properties": {
+        "columns": {
+          "type": "array",
+          "items": {
+            "$ref": "report-common.schema.json#/$defs/offset"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "status": {
+          "enum": [
+            "candidate",
+            "verified",
+            "failed",
+            "not_attempted"
+          ]
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^part-[0-9]{4}[.]parquet$"
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "const": "verified"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "file": {
+            "type": "null"
+          },
+          "sha256": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  }
+}

@@ -99,9 +99,9 @@ pub fn read_catalog(
         let Some(offset) = physical(pos) else {
             return Ok(unavailable());
         };
-        if let Some(mapping) = native.as_deref_mut() {
-            mapping.add(&mut pages, report.objects.len(), &object);
-        }
+        let row_group_counts = native
+            .as_deref_mut()
+            .and_then(|mapping| mapping.add(&mut pages, report.objects.len(), &object));
         report.objects.push(match object {
             Object::Schema(name) => CatalogObject::Schema {
                 offset,
@@ -115,6 +115,7 @@ pub fn read_catalog(
                 ..
             } => CatalogObject::Table {
                 offset,
+                row_group_counts,
                 schema: schema.into(),
                 name: name.into(),
                 declared_rows,

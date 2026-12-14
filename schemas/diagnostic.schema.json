@@ -235,6 +235,12 @@
                   },
                   "declared_rows": {
                     "$ref": "report-common.schema.json#/$defs/offset"
+                  },
+                  "row_group_counts": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "report-common.schema.json#/$defs/offset"
+                    }
                   }
                 }
               }

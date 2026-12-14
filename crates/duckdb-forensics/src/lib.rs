@@ -7,6 +7,7 @@ mod native;
 pub mod oracle;
 pub mod output;
 pub mod recover;
+pub mod salvage;
 mod util;
 pub mod verify;
 pub mod wal;

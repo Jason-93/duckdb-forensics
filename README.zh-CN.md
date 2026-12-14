@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-`duckdb-forensics` 用于离线检查 DuckDB 数据库和 WAL 文件，适合分析崩溃或写入中断后的现场。它只读取原始文件，不通过 DuckDB 打开它们，也不执行 WAL 重放、自动修复或数据恢复。
+`duckdb-forensics` 用于离线检查 DuckDB 数据库和 WAL 文件，适合分析崩溃或写入中断后的现场。它只读取原始文件，不通过 DuckDB 打开它们，不会自动修复原件。显式启用抢救功能后，可从主库副本导出经过回读验证的数据。
 
 目前可检查 DuckDB v2.0.0 的文件头、Block 布局与校验和、Meta Block 链，以及未加密 WAL v2 的帧结构。报告提供文本和 JSON 格式，统一诊断还支持离线 HTML，诊断可追溯到具体文件偏移，并区分直接观察、推断和无法确认的部分。
 
@@ -28,6 +28,21 @@ duckdb-forensics recover-test ./evidence --duckdb /path/to/duckdb --workspace ./
 - [统一诊断](schemas/diagnostic.schema.json) 检查完整物理块及同名 WAL。HTML 可离线查看，输出只创建新文件，拒绝 .wal 和 .duckdb 后缀。可选 `--map-blocks` 通过官方引擎查询仅含主库的副本，会显示对象名称。映射仅覆盖检查点中的段，共享块异常表示相关列可能受影响。限制为主库 16 GiB、256 张表、256 个段及每个输出流 64 KiB。请检查 mapping 状态。
 - [恢复实验](schemas/recovery-experiment.schema.json) 要求证据目录顶层仅有一个主库，工作目录位于证据目录外。提供可信的 v2.0.0 CLI 后，分别测试主库带 WAL、仅主库、按合格候选位置截断临时 WAL 的独立副本。跳过存在标识或迭代冲突的组合。标识未知时允许测试完整组合，请核对 `wal_pairing`。扫描通过列哈希读取基表并统计行数，空值表示无法确认。行数更多不代表更正确。结束时重新核验原件并清理临时副本。JSON 进程日志可能包含敏感元数据。
 - 每种方案的副本预算默认 16 GiB，可用 `--max-copy-bytes` 调整。单次进程超时 30 秒。扫描最多 256 张基表，设置 DuckDB 内存 512 MB、临时文件 256 MB 和两个线程。这些设置不提供原生进程沙箱。
+
+## 实验性检查点数据抢救
+
+```sh
+duckdb-forensics salvage evidence.duckdb --format json
+duckdb-forensics salvage evidence.duckdb --duckdb /path/to/duckdb --output-dir ./rescued
+```
+
+第一条命令只生成计划，默认不调用 DuckDB，也不写文件。它会显示表名和列名。每个行组按受影响的数据段和有效性位图边界切分，区间为左闭右开。清单中的列编号从 0 开始，对应表的 `columns`。多个列共用坏块时，相关范围都列入 `excluded`。无法完整映射的表会记录跳过原因。
+
+第二条命令需要可信的 DuckDB v2.0.0 和一个尚不存在的目录。请使用静止的证据副本，在隔离环境中运行，并保护输出目录中的敏感数据。只复制主库，**不重放 WAL**，因此可能遗漏后续插入和更新，也可能导出后来已删除的行。副本上限为 16 GiB，每次进程调用限时 30 秒，最多尝试 256 次导出。多列一起读取失败后逐列重试。DuckDB 扫描时可能访问选定范围外的坏块。
+
+查看 [manifest.json 的格式](schemas/salvage.schema.json)。只有 `verified` 分片才会保留 Parquet 文件和 SHA-256。分片含原检查点的 `__salvage_rowid`，同表同快照内可用它对齐各列。工具对比源查询与回读的行数、行号唯一性和边界、整行哈希异或值。验证无法证明业务数据正确。`incomplete_rows` 在计划中为 null，导出后统计至少缺一列的声明行数，不能据此认定永久丢失。目录不完整时，清单可能遗漏整张表。
+
+计划或完整检查点导出成功返回 0。部分导出返回 1，仍可使用清单中已验证的分片。`--fail-on corruption` 检出损坏也返回 1。参数或操作错误返回 2，缺少清单的输出应视为未完成。
 
 ## 支持范围与验证状态
 

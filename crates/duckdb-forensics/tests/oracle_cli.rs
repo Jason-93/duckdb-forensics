@@ -525,3 +525,147 @@ fn real_native_physical_segments_match_engine() {
     assert_eq!(signature(&native.segments), signature(&engine.segments));
     assert_eq!(before, sha256(&path));
 }
+
+fn export_manifest(db: &Path, exe: &Path, out: &Path, code: i32) -> serde_json::Value {
+    let before = sha256(db);
+    let result = Command::new(binary())
+        .arg("salvage")
+        .arg(db)
+        .arg("--duckdb")
+        .arg(exe)
+        .arg("--output-dir")
+        .arg(out)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(code), "{result:?}");
+    assert_eq!(sha256(db), before);
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        report,
+        serde_json::from_slice::<serde_json::Value>(&fs::read(out.join("manifest.json")).unwrap())
+            .unwrap()
+    );
+    assert_eq!(report["input_sha256"], before);
+    assert_eq!(fs::metadata(out).unwrap().permissions().mode() & 0o077, 0);
+    report
+}
+
+#[test]
+fn salvage_discards_parts_when_readback_differs() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("db");
+    let out = tmp.path().join("parts");
+    fs::write(&db, NORMAL_DB).unwrap();
+    let (exe, _) = mock_oracle(
+        &tmp,
+        "v2.0.0",
+        r#"
+case "$last" in
+    ATTACH*) touch part-0001.parquet part-0002.parquet part-0003.parquet; echo 2,2,0,1,111 ;;
+    *) echo 2,2,0,1,222 ;;
+esac"#,
+    );
+    let report = export_manifest(&db, &exe, &out, 1);
+    let t = &report["tables"][0];
+    assert_eq!(t["incomplete_rows"], 2);
+    let parts = t["ranges"][0]["results"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert!(
+        parts
+            .iter()
+            .all(|p| p["reason"] == "readback_mismatch" && p["file"].is_null())
+    );
+    assert_eq!(fs::read_dir(out).unwrap().count(), 1);
+}
+
+fn salvage_sql(exe: &Path, dir: &Path, db: &str, sql: &str) -> String {
+    let result = Command::new(exe)
+        .current_dir(dir)
+        .args([
+            "-no-agent",
+            "-init",
+            "/dev/null",
+            "-csv",
+            "-noheader",
+            db,
+            sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    String::from_utf8(result.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+#[ignore = "requires DUCKDB_V2_0_0"]
+fn salvage_real_checkpoint_quotes_names_and_excludes_wal() {
+    let exe = fs::canonicalize(std::env::var_os("DUCKDB_V2_0_0").unwrap()).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("db.duckdb");
+    salvage_sql(
+        &exe,
+        tmp.path(),
+        "db.duckdb",
+        r#"CREATE TABLE "we""ird" AS SELECT i AS "select", 42 AS c FROM range(5) r(i); CHECKPOINT;"#,
+    );
+    let wal = tmp.path().join("db.duckdb.wal");
+    fs::write(&wal, NORMAL_WAL).unwrap();
+    let out = tmp.path().join("parts");
+    let report = export_manifest(&db, &exe, &out, 0);
+    assert_eq!(report["wal_present"], true);
+    assert_eq!(fs::read(wal).unwrap(), NORMAL_WAL);
+    assert_eq!(report["status"], "verified_checkpoint");
+    let part = &report["tables"][0]["ranges"][0]["results"][0];
+    assert_eq!(part["sha256"], sha256(&out.join("part-0001.parquet")));
+    assert_eq!(
+        salvage_sql(
+            &exe,
+            &out,
+            ":memory:",
+            r#"SELECT count(*) FROM 'part-0001.parquet' WHERE "select"=__salvage_rowid AND c=42"#
+        ),
+        "5"
+    );
+}
+
+#[test]
+#[ignore = "requires DUCKDB_V2_0_0"]
+fn salvage_real_damaged_column_keeps_intact_ids() {
+    let exe = fs::canonicalize(std::env::var_os("DUCKDB_V2_0_0").unwrap()).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("db.duckdb");
+    salvage_sql(
+        &exe,
+        tmp.path(),
+        "db.duckdb",
+        "SET threads=1; CREATE TABLE data AS SELECT hash(i)::UBIGINT h, i::INTEGER id FROM range(100000) t(i); CHECKPOINT;",
+    );
+    let diagnosis = duckdb_forensics::diagnose::diagnose_native(&db).unwrap();
+    let first = diagnosis
+        .segments
+        .iter()
+        .find(|s| s.column_name == "h" && s.start == 0)
+        .unwrap();
+    let mut bytes = fs::read(&db).unwrap();
+    bytes[first.file_offset.unwrap() as usize] ^= 1;
+    fs::write(&db, bytes).unwrap();
+    let out = tmp.path().join("parts");
+    let report = export_manifest(&db, &exe, &out, 1);
+    assert_eq!(report["status"], "partial");
+    let t = &report["tables"][0];
+    assert!(t["incomplete_rows"].as_u64().unwrap() >= first.count);
+    let range = &t["ranges"][0];
+    assert_eq!(range["excluded"], serde_json::json!([0]));
+    assert_eq!(range["end"], first.count);
+    assert_eq!(range["results"][0]["status"], "verified");
+    assert_eq!(
+        salvage_sql(
+            &exe,
+            &out,
+            ":memory:",
+            "SELECT count(distinct id) FROM read_parquet('part-*.parquet',union_by_name=true) WHERE id=__salvage_rowid"
+        ),
+        "100000"
+    );
+}

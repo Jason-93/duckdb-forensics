@@ -46,6 +46,8 @@ pub enum CatalogObject {
         name: String,
         columns: Vec<CatalogColumn>,
         declared_rows: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        row_group_counts: Option<Vec<u64>>,
     },
 }
 
@@ -176,6 +178,7 @@ impl Diagnostic {
                         name,
                         columns,
                         declared_rows,
+                        ..
                     } => {
                         let _ = writeln!(
                             out,

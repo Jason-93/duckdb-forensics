@@ -3,6 +3,7 @@
 pub mod diagnostic;
 pub mod oracle;
 pub mod recovery;
+pub mod salvage;
 pub mod verify;
 pub mod wal;
 

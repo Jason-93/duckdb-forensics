@@ -27,6 +27,10 @@ pub struct Pages<'a> {
     reads: usize,
     remaining: usize,
 }
+struct MappedTable {
+    segments: Vec<Segment>,
+    group_rows: Vec<u64>,
+}
 impl<'a> Pages<'a> {
     pub fn new(file: &'a mut File, header: &'a SelectedHeaderReport) -> Self {
         Self {
@@ -107,9 +111,10 @@ impl<'a> Pages<'a> {
         schema: &str,
         name: &str,
         budget: usize,
-    ) -> Result<Vec<Segment>, &'static str> {
+    ) -> Result<MappedTable, &'static str> {
         let types: Vec<_> = columns.iter().map(|c| c.type_id).collect();
         let groups = self.read(storage, |bytes| row_groups(bytes, &types, rows))?;
+        let group_rows = groups.iter().map(|g| g.count).collect();
         let mut out = Vec::new();
         let alloc = self.header.block_alloc_size;
         for (group_id, g) in groups.into_iter().enumerate() {
@@ -151,7 +156,10 @@ impl<'a> Pages<'a> {
                 }
             }
         }
-        Ok(out)
+        Ok(MappedTable {
+            segments: out,
+            group_rows,
+        })
     }
 }
 
@@ -162,7 +170,7 @@ impl NativeMap {
         pages: &mut Pages<'_>,
         index: usize,
         object: &duckdb_format::catalog::Object<'_>,
-    ) {
+    ) -> Option<Vec<u64>> {
         let duckdb_format::catalog::Object::Table {
             schema,
             name,
@@ -171,7 +179,7 @@ impl NativeMap {
             storage,
         } = object
         else {
-            return;
+            return None;
         };
         match pages.table(
             *storage,
@@ -181,12 +189,20 @@ impl NativeMap {
             name,
             256 - self.segments.len(),
         ) {
-            Ok(entries) => self.segments.extend(entries),
-            Err(reason) => self.unknowns.push(Unknown {
-                code: format!("native_{reason}"),
-                structure_path: format!("catalog.objects[{index}]"),
-                reason: format!("Checkpoint mapping omitted for {schema:?}.{name:?} ({reason})."),
-            }),
+            Ok(table) => {
+                self.segments.extend(table.segments);
+                Some(table.group_rows)
+            }
+            Err(reason) => {
+                self.unknowns.push(Unknown {
+                    code: format!("native_{reason}"),
+                    structure_path: format!("catalog.objects[{index}]"),
+                    reason: format!(
+                        "Checkpoint mapping omitted for {schema:?}.{name:?} ({reason})."
+                    ),
+                });
+                None
+            }
         }
     }
 }

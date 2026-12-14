@@ -12,6 +12,10 @@ const NORMAL_DB: &[u8] = include_bytes!("fixtures/normal.duckdb");
 const NORMAL_WAL: &[u8] = include_bytes!("fixtures/normal.wal");
 const SCHEMAS: &[(&str, &str)] = &[
     (
+        "salvage",
+        include_str!("../../../schemas/salvage.schema.json"),
+    ),
+    (
         "diagnostic",
         include_str!("../../../schemas/diagnostic.schema.json"),
     ),
@@ -71,6 +75,8 @@ fn all_normal_reports_validate_against_their_schema() {
     fs::write(&database, NORMAL_DB).expect("database");
     fs::write(&wal, NORMAL_WAL).expect("WAL");
 
+    let salvage = duckdb_forensics::salvage::salvage(&database, None).unwrap();
+    assert_valid("salvage", &serde_json::to_value(salvage).unwrap());
     let inspection = inspect_path(&database, false).expect("inspection");
     let inspection_json = serde_json::to_value(&inspection).expect("inspection JSON");
     assert_valid("inspection-report", &inspection_json);
