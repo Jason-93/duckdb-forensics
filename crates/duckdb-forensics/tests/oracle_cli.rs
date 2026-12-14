@@ -241,10 +241,9 @@ fn oracle_invalid_utf8_is_preserved_as_hex() {
 }
 
 #[test]
+#[ignore = "requires DUCKDB_V2_0_0"]
 fn explicitly_provided_real_duckdb_v2_is_supported() {
-    let Some(executable) = std::env::var_os("DUCKDB_V2_0_0") else {
-        return;
-    };
+    let executable = std::env::var_os("DUCKDB_V2_0_0").expect("set DUCKDB_V2_0_0");
     let directory = tempfile::tempdir().expect("tempdir");
     let database = directory.path().join("evidence.duckdb");
     fs::write(&database, NORMAL_DB).expect("database");
@@ -253,4 +252,64 @@ fn explicitly_provided_real_duckdb_v2_is_supported() {
     assert_eq!(oracle.version.as_deref(), Some("v2.0.0"));
     assert_eq!(oracle.runs.len(), 2);
     assert_eq!(oracle.comparison, OracleComparison::Agreement);
+}
+
+#[test]
+#[ignore = "requires DUCKDB_V2_0_0"]
+fn real_crash_wal_matches_checkpoint_and_preserves_transaction_boundaries() {
+    use duckdb_report::recovery::WalPairing;
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::Instant;
+    let executable =
+        fs::canonicalize(std::env::var_os("DUCKDB_V2_0_0").expect("set DUCKDB_V2_0_0")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(executable)
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .args([
+            "-no-agent",
+            "-batch",
+            "-bail",
+            "-init",
+            "/dev/null",
+            "test.duckdb",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Keep stdin open to prevent a clean close and checkpoint before the simulated crash.
+    let sql = "CREATE TABLE t(i INT); CHECKPOINT; INSERT INTO t VALUES (1),(2); UPDATE t SET i=3 WHERE i=2; DELETE FROM t WHERE i=1; COPY (SELECT count(*) FROM t) TO 'done.csv';";
+    let sent = writeln!(child.stdin.as_mut().unwrap(), "{sql}");
+    let ready = dir.path().join("done.csv");
+    let start = Instant::now();
+    while sent.is_ok()
+        && !ready.exists()
+        && start.elapsed() < Duration::from_secs(15)
+        && child.try_wait().unwrap().is_none()
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    child.wait().unwrap();
+    sent.unwrap();
+    assert!(ready.exists(), "DuckDB did not finish all three commits");
+    let plan = duckdb_forensics::recover_plan_path(dir.path()).unwrap();
+    assert_eq!(plan.observed_facts.wal_pairing, Some(WalPairing::Matched));
+    assert!(plan.candidate_actions.is_empty());
+    let wal = plan.observed_facts.wal.unwrap();
+    assert_eq!(wal.status, duckdb_report::wal::WalStatus::Complete);
+    assert_eq!(wal.confirmed_flushes.len(), 3);
+    assert_eq!(wal.last_good_flush.unwrap().end_offset, wal.input.file_size);
+    for kind in ["insert_tuple", "update_tuple", "delete_tuple"] {
+        assert!(wal.entries.iter().any(|entry| entry.entry_type == kind));
+    }
+    let path = dir.path().join("test.duckdb.wal");
+    let second = wal.confirmed_flushes[1].end_offset;
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, &bytes[..second as usize + 8]).unwrap();
+    let damaged = duckdb_forensics::recover_plan_path(dir.path()).unwrap();
+    assert_eq!(damaged.candidate_actions.len(), 1);
+    assert_eq!(damaged.candidate_actions[0].target_offset, second);
 }

@@ -141,6 +141,7 @@ impl VerifyReport {
             },
             coverage: VerifyCoverage {
                 file_size,
+                checked: report.coverage.checked,
                 ..VerifyCoverage::default()
             },
             findings: report.findings,

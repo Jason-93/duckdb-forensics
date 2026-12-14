@@ -41,6 +41,7 @@
       "properties": {
         "offset": { "$ref": "report-common.schema.json#/$defs/offset" },
         "length": { "$ref": "report-common.schema.json#/$defs/offset" },
+        "db_identifier_hex": { "type": ["string", "null"], "pattern": "^[0-9a-f]{32}$" },
         "checkpoint_iteration": { "$ref": "report-common.schema.json#/$defs/optionalOffset" }
       }
     },

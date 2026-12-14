@@ -148,6 +148,10 @@ fn version_one_additive_fields_accept_legacy_wal_json() {
         .as_object_mut()
         .expect("input object")
         .remove("path_encoding");
+    value["version_header"]
+        .as_object_mut()
+        .unwrap()
+        .remove("db_identifier_hex");
     for field in ["reported_entries", "entries_omitted", "not_decoded_entries"] {
         value["summary"]
             .as_object_mut()

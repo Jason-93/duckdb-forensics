@@ -7,17 +7,17 @@ use std::path::{Path, PathBuf};
 use duckdb_report::oracle::OracleComparison;
 use duckdb_report::recovery::{
     CandidateAction, EvidenceFileReport, ObservedFacts, PossibleDataLoss, RecoveryPlanReport,
-    RecoveryPlanStatus, RecoveryRisk,
+    RecoveryPlanStatus, RecoveryRisk, WalPairing,
 };
-use duckdb_report::verify::VerifyReport;
+use duckdb_report::verify::{VerifyReport, VerifyStatus};
 use duckdb_report::wal::{WalReport, WalStatus};
 use duckdb_report::{Confidence, Evidence, Finding, Location, Severity, Unknown};
 use sha2::{Digest, Sha256};
 
 use crate::oracle::{OracleError, run_oracle};
 use crate::util::path_text;
-use crate::verify::{VerifyError, VerifyLimits, verify_path_with_limits};
-use crate::wal::{WalInspectError, WalInspectionLimits, inspect_wal_path_with_limits};
+use crate::verify::{VerifyError, VerifyLimits, verify_path_with_inventory};
+use crate::wal::{WalInspectError, WalInspectionLimits, inspect_wal_path_with_inventory};
 
 const HASH_BUFFER_SIZE: usize = 1024 * 1024;
 const DEFAULT_MAX_EVIDENCE_FILES: usize = 100_000;
@@ -152,6 +152,7 @@ pub fn recover_plan_with_options(
             files: before.files.clone(),
             inventory_complete: before.complete,
             evidence_unchanged: before.complete,
+            wal_pairing: None,
             database: None,
             wal: None,
             oracle: None,
@@ -200,26 +201,31 @@ pub fn recover_plan_with_options(
         ));
     } else {
         let database_path = &databases[0];
-        let verification = verify_path_with_limits(database_path, false, limits.verify)?;
+        // Only top-level files are selected. Include the encoding to distinguish
+        // a non-UTF8 name from a literal string containing its hex encoding.
+        let inventoried = |path: &Path| {
+            let (name, encoding) = path_text(path.strip_prefix(&canonical).ok()?);
+            before
+                .files
+                .iter()
+                .find(|file| file.path == name && file.path_encoding == encoding)
+        };
+        let mut verification = verify_path_with_inventory(
+            database_path,
+            false,
+            limits.verify,
+            inventoried(database_path),
+        )?;
         append_verification(&mut report, &verification);
-        report.observed_facts.database = Some(verification);
 
         let wal_path = wal_path(database_path);
         let wal_present = is_regular_file(&wal_path);
         if wal_present {
-            let wal = inspect_wal_path_with_limits(&wal_path, limits.wal)?;
+            let wal =
+                inspect_wal_path_with_inventory(&wal_path, limits.wal, inventoried(&wal_path))?;
             append_wal(&mut report, &wal);
-            if let Some(action) = candidate_wal_truncation(&wal_path, &wal) {
-                report.risks.push(RecoveryRisk {
-                    code: "possible_post_flush_data_loss".to_owned(),
-                    message: "Truncating at a verified Flush discards every later byte, including potentially valid Entries that have no later verified Flush. This is not a lossless recovery claim.".to_owned(),
-                });
-                report.risks.push(RecoveryRisk {
-                    code: "mandatory_reverification".to_owned(),
-                    message: "A candidate result can still disagree with DuckDB or contain unsupported structures; rerun main-file, WAL, and optional Oracle checks on the copied result.".to_owned(),
-                });
-                report.candidate_actions.push(action);
-            }
+            let pairing = assess_pairing(&verification, &wal, &mut report);
+            report.observed_facts.wal_pairing = Some(pairing);
             report.observed_facts.wal = Some(wal);
         } else {
             report.status = RecoveryPlanStatus::Incomplete;
@@ -231,14 +237,12 @@ pub fn recover_plan_with_options(
             });
         }
 
-        if let Some(executable) = duckdb
-            && let Some(verification) = report.observed_facts.database.as_ref()
-        {
+        if let Some(executable) = duckdb {
             let oracle = run_oracle(
                 executable,
                 database_path,
                 wal_present.then_some(wal_path.as_path()),
-                verification,
+                &verification,
             )?;
             match oracle.comparison {
                 OracleComparison::Disagreement => {
@@ -258,11 +262,10 @@ pub fn recover_plan_with_options(
                 }
                 OracleComparison::Agreement => {}
             }
-            if let Some(database) = report.observed_facts.database.as_mut() {
-                database.oracle = Some(oracle.clone());
-            }
+            verification.oracle = Some(oracle.clone());
             report.observed_facts.oracle = Some(oracle);
         }
+        report.observed_facts.database = Some(verification);
     }
 
     let after = inventory(
@@ -277,27 +280,119 @@ pub fn recover_plan_with_options(
         report
             .findings
             .push(recovery_limit_finding(resource, limit));
-        report.candidate_actions.clear();
     }
     if !report.observed_facts.evidence_unchanged {
         report.status = RecoveryPlanStatus::Incomplete;
-        report.candidate_actions.clear();
         report.findings.push(recovery_finding(
             "evidence_changed_during_analysis",
             "The original evidence file set or hashes changed during analysis; external modification cannot be ruled out.",
             Vec::new(),
         ));
     }
+    // Only propose an action after the final inventory and optional copy-open test.
+    let facts = &report.observed_facts;
+    if facts.evidence_unchanged
+        && facts.wal_pairing == Some(WalPairing::Matched)
+        && facts
+            .database
+            .as_ref()
+            .is_some_and(|db| db.status == VerifyStatus::Complete)
+        && facts
+            .oracle
+            .as_ref()
+            .is_none_or(|oracle| oracle.comparison == OracleComparison::Disagreement)
+        && let [database] = databases.as_slice()
+        && let Some(wal) = &facts.wal
+        && let Some(action) = candidate_wal_truncation(&wal_path(database), wal)
+    {
+        report.risks.push(RecoveryRisk {
+            code: "possible_post_flush_data_loss".to_owned(),
+            message:
+                "Truncation discards every byte after the verified Flush. Data loss is possible."
+                    .to_owned(),
+        });
+        report.risks.push(RecoveryRisk {
+            code: "mandatory_reverification".to_owned(),
+            message: "Verify the copied main file and WAL again and check the result with DuckDB."
+                .to_owned(),
+        });
+        report.candidate_actions.push(action);
+    }
     Ok(report)
 }
 
+fn assess_pairing(
+    db: &VerifyReport,
+    wal: &WalReport,
+    report: &mut RecoveryPlanReport,
+) -> WalPairing {
+    let field = |name: &str| {
+        db.observations
+            .iter()
+            .find(|obs| obs.structure_path == "main_header" && obs.name == name)
+            .and_then(|obs| obs.value.as_str())
+    };
+    let header = wal.version_header.as_ref();
+    let wal_id = header.and_then(|h| h.db_identifier_hex.as_deref());
+    let db_iteration = db.selected_header.as_ref().map(|h| h.iteration);
+    let wal_iteration = header.and_then(|h| h.checkpoint_iteration);
+    let pairing = match (field("checksum_status"), field("db_identifier_hex"), wal_id) {
+        (Some("valid"), Some(db_id), Some(id))
+            if wal.version == Some(2) && db.selected_header.is_some() =>
+        {
+            if db_id != id {
+                report.findings.push(recovery_finding(
+                    "wal_identifier_mismatch",
+                    "Database and WAL identifiers differ. Check the source of both files.",
+                    vec![
+                        Evidence::new("database_identifier", db_id).at_offset(124),
+                        Evidence::new("wal_identifier", id),
+                    ],
+                ));
+                WalPairing::Mismatched
+            } else if let (Some(current), Some(recorded)) = (db_iteration, wal_iteration) {
+                if current == recorded {
+                    WalPairing::Matched
+                } else {
+                    report.findings.push(recovery_finding("wal_checkpoint_inconsistent",
+                        "WAL checkpoint iteration differs from the selected Database Header. The checkpoint history is unresolved.",
+                        vec![Evidence::new("database_iteration", current), Evidence::new("wal_iteration", recorded)]));
+                    WalPairing::CheckpointInconsistent
+                }
+            } else {
+                WalPairing::Unknown
+            }
+        }
+        _ => WalPairing::Unknown,
+    };
+    if pairing == WalPairing::Unknown && wal.status != WalStatus::Empty {
+        report.unknowns.push(Unknown {
+            code: "wal_pairing_unknown".to_owned(),
+            structure_path: "observed_facts.wal_pairing".to_owned(),
+            reason: "Matching requires a verified main header, a selected Database Header, a WAL v2 identifier and a checkpoint iteration.".to_owned(),
+        });
+    }
+    if pairing != WalPairing::Matched && wal.status != WalStatus::Empty {
+        report.status = RecoveryPlanStatus::Incomplete;
+    }
+    pairing
+}
+
 fn candidate_wal_truncation(path: &Path, wal: &WalReport) -> Option<CandidateAction> {
-    if wal.status == WalStatus::ResourceLimitReached {
+    // A complete but unflushed suffix or an undecoded type alone is insufficient.
+    if wal.status != WalStatus::Incomplete
+        || wal.summary.unknown_type_entries != 0
+        || (wal.summary.truncated_entries == 0 && wal.summary.checksum_failed_entries == 0)
+    {
         return None;
     }
     let flush = wal.last_good_flush?;
     let file_size = wal.input.file_size;
-    if flush.end_offset >= file_size {
+    // Reject damage in the middle of the log or after intact unflushed entries.
+    if flush.end_offset >= file_size
+        || wal.first_unparsed_offset != Some(flush.end_offset)
+        || wal.summary.total_entries != flush.entry_index + 2
+    {
         return None;
     }
     let sha256 = wal.input.sha256.clone()?;

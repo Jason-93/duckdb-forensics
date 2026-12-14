@@ -128,6 +128,14 @@ pub fn inspect_wal_path_with_limits(
     path: &Path,
     limits: WalInspectionLimits,
 ) -> Result<WalReport, WalInspectError> {
+    inspect_wal_path_with_inventory(path, limits, None)
+}
+
+pub(crate) fn inspect_wal_path_with_inventory(
+    path: &Path,
+    limits: WalInspectionLimits,
+    inventory: Option<&duckdb_report::recovery::EvidenceFileReport>,
+) -> Result<WalReport, WalInspectError> {
     let canonical_path = path
         .canonicalize()
         .map_err(|source| WalInspectError::Canonicalize {
@@ -162,7 +170,10 @@ pub fn inspect_wal_path_with_limits(
         return Ok(report);
     }
 
-    report.input.sha256 = Some(stream_sha256(&mut file)?);
+    report.input.sha256 = Some(match inventory {
+        Some(entry) if entry.file_size == file_size => entry.sha256.clone(),
+        _ => stream_sha256(&mut file)?,
+    });
     if file_size == 0 {
         report.status = WalStatus::Empty;
         report.retain_finding(finding(
@@ -213,6 +224,9 @@ pub fn inspect_wal_path_with_limits(
     report.version_header = Some(WalVersionHeaderReport {
         offset: 0,
         length: version_header.length,
+        db_identifier_hex: version_header
+            .database_identifier
+            .map(|id| crate::util::hex(&id)),
         checkpoint_iteration: version_header.checkpoint_iteration,
     });
     report.scan_stop_offset = version_header.length;

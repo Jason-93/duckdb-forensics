@@ -337,3 +337,45 @@ fn text_output_contains_coverage_and_no_health_claim() {
     }
     assert!(!text.to_lowercase().contains("healthy"));
 }
+
+#[test]
+fn coverage_only_counts_checks_that_ran() {
+    let directory = tempfile::tempdir().unwrap();
+    for size in [3, 103, 4096, 4100] {
+        let path = fixture(&directory, "short.duckdb", &NORMAL[..size]);
+        let (report, _) = run_json(&path, false);
+        assert_eq!(
+            report.coverage.integrity_checked_bytes,
+            if size < 4096 { 0 } else { 4088 }
+        );
+        assert_eq!(
+            report
+                .coverage
+                .checked
+                .iter()
+                .any(|v| v == "main_header.checksum"),
+            size >= 4096
+        );
+        assert!(
+            !report
+                .coverage
+                .checked
+                .iter()
+                .any(|v| v.contains("geometry")
+                    || (v.contains("database_header") && v.contains("checksum")))
+        );
+    }
+}
+
+#[test]
+fn corruption_exit_is_opt_in_and_preserves_json() {
+    let directory = tempfile::tempdir().unwrap();
+    for (input, code) in [(NORMAL, 0), (&NORMAL[..103], 1)] {
+        let path = fixture(&directory, "exit.duckdb", input);
+        let default = run(&path, &["--format", "json"]);
+        let strict = run(&path, &["--format", "json", "--fail-on", "corruption"]);
+        assert!(default.status.success());
+        assert_eq!(strict.status.code(), Some(code));
+        assert_eq!(default.stdout, strict.stdout);
+    }
+}

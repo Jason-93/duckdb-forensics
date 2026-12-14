@@ -50,6 +50,7 @@ pub enum WalEntryParseStatus {
 pub struct WalVersionHeaderReport {
     pub offset: u64,
     pub length: u64,
+    pub db_identifier_hex: Option<String>,
     pub checkpoint_iteration: Option<u64>,
 }
 
@@ -341,8 +342,11 @@ pub fn render_wal_text(report: &WalReport) -> String {
     if let Some(header) = &report.version_header {
         let _ = writeln!(
             output,
-            "  Version header: offset={}, length={}, checkpoint_iteration={:?}",
-            header.offset, header.length, header.checkpoint_iteration
+            "  Version header: offset={}, length={}, checkpoint_iteration={:?}, db_identifier={}",
+            header.offset,
+            header.length,
+            header.checkpoint_iteration,
+            header.db_identifier_hex.as_deref().unwrap_or("unknown")
         );
     }
 

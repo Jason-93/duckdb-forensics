@@ -93,7 +93,9 @@ duckdb-forensics recover-plan <EVIDENCE_DIR> [--format text|json] [--duckdb PATH
 
 命令先递归清点并哈希目录中的普通文件，再分析顶层唯一的 `.duckdb` 及其同名 `.wal`，最后重新核对文件集合和哈希。缺少数据库、存在多个候选数据库、清单不完整或文件在分析期间发生变化时，都不会给出恢复动作。
 
-如果连续可信前缀中的 `last_good_flush` 位于 EOF 之前，报告可能包含 `candidate_wal_truncation` 建议，记录目标偏移、WAL 哈希、Flush 依据和可能丢失的区间 `[target_offset, wal_file_size)`。该区间可能含有完整但尚未 Flush 的 Entry，因此无法据此确定事务或行级损失。任何人工操作都必须在副本上进行，并重新校验结果。
+WAL 版本头的 `db_identifier_hex` 用于与主文件标识比对，Checkpoint 迭代号与选中的 Database Header 比对。`observed_facts.wal_pairing` 可为 `matched`（一致）、`mismatched`（标识冲突）、`checkpoint_inconsistent`（迭代号不同）或 `unknown`（证据不足）。未检查配对时为 `null`。迭代号不同需要进一步核实检查点历史，不能据此认定文件损坏。分析复用首次清单的哈希，结束后独立重新计算并核对。
+
+只有主库默认检查通过、标识与迭代号均匹配、证据未变化，且连续验证的 `last_good_flush` 后面仅有一个截断或校验失败的末帧时，才考虑 `candidate_wal_truncation`。完整但尚未 Flush 的记录不会触发建议。启用 Oracle 时，副本打开成功或结果无法判定也会阻止建议。手动截断可能丢失 `[target_offset, wal_file_size)` 内的全部数据，必须仅在副本上操作并重新验证。
 
 工具本身不会执行截断、删除、改名或覆盖。JSON 字段约束见 [`schemas/recovery-plan.schema.json`](schemas/recovery-plan.schema.json)。
 
@@ -134,7 +136,7 @@ duckdb-forensics recover-plan <EVIDENCE_DIR> [--format text|json] [--duckdb PATH
 | `unknown` | 当前证据不足，或结果无法与现有检查直接对应 |
 | `informational` | 空 WAL、额外 Block、零填充尾部等观察信息 |
 
-I/O、JSON 序列化和输出安全错误属于运行错误，退出码为 2。分析完成时退出码为 0，即使报告中包含 corruption 或 unsupported。
+所有命令默认在分析完成后返回 0。加上 `--fail-on corruption` 后，报告中包含 `corruption` 分类时，命令会先输出报告再返回 1。参数、I/O、序列化和输出安全错误返回 2。
 
 ### 文本、路径与数字
 
@@ -194,7 +196,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-测试不需要网络或 DuckDB；公开故障样本的集成测试需要 Python 3。模拟 Oracle 测试覆盖失败、超时、输出限制、非法 UTF-8 和副本隔离。设置 `DUCKDB_V2_0_0=/path/to/duckdb` 后，才会额外运行真实 v2.0.0 引擎测试。
+默认测试离线运行，故障样本测试需要 Python 3。Unix 系统可运行 `DUCKDB_V2_0_0=/path/to/duckdb cargo test --locked --test oracle_cli -- --ignored`，检查官方引擎能否打开副本，并验证 INSERT、UPDATE、DELETE 后进程中断留下的 WAL。macOS CI 校验指定版本 CLI 压缩包的哈希后执行这两项测试。
 
 ### 属性测试与最小复现
 

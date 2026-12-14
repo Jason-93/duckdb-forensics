@@ -32,7 +32,17 @@ pub struct EvidenceFileReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WalPairing {
+    Matched,
+    Mismatched,
+    CheckpointInconsistent,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObservedFacts {
+    pub wal_pairing: Option<WalPairing>,
     pub files: Vec<EvidenceFileReport>,
     #[serde(default = "default_true")]
     pub inventory_complete: bool,
@@ -115,6 +125,9 @@ pub fn render_recovery_plan_text(report: &RecoveryPlanReport) -> String {
         );
     } else {
         let _ = writeln!(output, "  Main-file verification: unavailable");
+    }
+    if let Some(pairing) = &report.observed_facts.wal_pairing {
+        let _ = writeln!(output, "  WAL pairing: {pairing:?}");
     }
     if let Some(wal) = &report.observed_facts.wal {
         let _ = writeln!(

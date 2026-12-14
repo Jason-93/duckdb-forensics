@@ -101,6 +101,15 @@ pub fn inspect_path_with_limits(
     hide_path: bool,
     limits: InspectionLimits,
 ) -> Result<InspectionReport, InspectError> {
+    inspect_path_with_inventory(path, hide_path, limits, None)
+}
+
+pub(crate) fn inspect_path_with_inventory(
+    path: &Path,
+    hide_path: bool,
+    limits: InspectionLimits,
+    inventory: Option<&duckdb_report::recovery::EvidenceFileReport>,
+) -> Result<InspectionReport, InspectError> {
     let canonical_path = path
         .canonicalize()
         .map_err(|source| InspectError::Canonicalize {
@@ -158,7 +167,10 @@ pub fn inspect_path_with_limits(
         return Ok(report);
     }
 
-    report.input.sha256 = Some(stream_sha256(&mut file)?);
+    report.input.sha256 = Some(match inventory {
+        Some(entry) if entry.file_size == file_size => entry.sha256.clone(),
+        _ => stream_sha256(&mut file)?,
+    });
     report.coverage.checked.push("input.sha256".to_owned());
 
     let main_page = read_header_page(&mut file, 0)?;
@@ -338,11 +350,19 @@ fn inspect_database_headers(
         };
 
         if !page.is_complete() {
+            report
+                .coverage
+                .not_checked
+                .push(format!("{path}.checksum and raw fields (incomplete page)"));
             report_truncated_page(report, &path, offset, page.available);
             assessments.push(assessment);
             continue;
         }
 
+        report
+            .coverage
+            .checked
+            .extend([format!("{path}.checksum"), format!("{path}.raw_fields")]);
         let checksum = page.checksum()?;
         observe_checksum(report, &path, offset, checksum);
         assessment.checksum = Some(checksum);
@@ -373,19 +393,6 @@ fn inspect_database_headers(
         .coverage
         .checked
         .push("database_header[*].availability".to_owned());
-    report
-        .coverage
-        .checked
-        .push("database_header[*].checksum".to_owned());
-    report
-        .coverage
-        .checked
-        .push("database_header[*].raw_fields".to_owned());
-    report
-        .coverage
-        .checked
-        .push("geometry.recorded_file_end".to_owned());
-
     select_database_header(report, &assessments);
     Ok(())
 }
@@ -535,6 +542,10 @@ fn validate_database_header(
     }
 
     if verify_block_alloc_size(effective_alloc).is_ok() {
+        report
+            .coverage
+            .checked
+            .push(format!("{path}.geometry.recorded_file_end"));
         let geometry = checked_recorded_file_end(header.block_count, effective_alloc);
         match geometry {
             Ok(expected_file_end) => {

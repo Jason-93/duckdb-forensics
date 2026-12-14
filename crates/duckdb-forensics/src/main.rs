@@ -25,6 +25,13 @@ use duckdb_report::wal::render_wal_text;
     about = "Offline DuckDB crash-site inspector"
 )]
 struct Cli {
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        help = "Return exit code 1 after writing a report with corruption findings"
+    )]
+    fail_on: Option<FailOn>,
     #[command(subcommand)]
     command: Command,
 }
@@ -82,6 +89,11 @@ enum Command {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum FailOn {
+    Corruption,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum OutputFormat {
     Text,
     Json,
@@ -116,7 +128,7 @@ impl Error for AppError {}
 
 fn main() -> ExitCode {
     match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("duckdb-forensics: {error}");
             ExitCode::from(2)
@@ -124,7 +136,18 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<(), AppError> {
+fn run(cli: Cli) -> Result<ExitCode, AppError> {
+    let exit_code = |findings: &[duckdb_report::Finding]| {
+        if matches!(cli.fail_on, Some(FailOn::Corruption))
+            && findings
+                .iter()
+                .any(|f| f.category == duckdb_report::FindingCategory::Corruption)
+        {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
+    };
     match cli.command {
         Command::Inspect {
             db_path,
@@ -148,7 +171,8 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 io::stdout()
                     .write_all(rendered.as_bytes())
                     .map_err(AppError::Stdout)
-            }
+            }?;
+            Ok(exit_code(&report.findings))
         }
         Command::Verify {
             db_path,
@@ -169,7 +193,8 @@ fn run(cli: Cli) -> Result<(), AppError> {
             };
             io::stdout()
                 .write_all(rendered.as_bytes())
-                .map_err(AppError::Stdout)
+                .map_err(AppError::Stdout)?;
+            Ok(exit_code(&report.findings))
         }
         Command::RecoverPlan {
             evidence_dir,
@@ -193,7 +218,8 @@ fn run(cli: Cli) -> Result<(), AppError> {
             };
             io::stdout()
                 .write_all(rendered.as_bytes())
-                .map_err(AppError::Stdout)
+                .map_err(AppError::Stdout)?;
+            Ok(exit_code(&report.findings))
         }
         Command::Wal {
             wal_path,
@@ -216,7 +242,8 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 io::stdout()
                     .write_all(rendered.as_bytes())
                     .map_err(AppError::Stdout)
-            }
+            }?;
+            Ok(exit_code(&report.findings))
         }
     }
 }

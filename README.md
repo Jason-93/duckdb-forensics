@@ -120,7 +120,9 @@ duckdb-forensics recover-plan <EVIDENCE_DIR> [--format text|json] [--duckdb PATH
 
 The command inventories and hashes every regular file recursively, analyzes one unambiguous top-level `.duckdb` and its exact companion `.wal`, then rechecks the original inventory and hashes. It never executes recovery. Its JSON always separates `observed_facts`, `findings`, `inferences`, `unknowns`, `candidate_actions`, and `risks`; see [`schemas/recovery-plan.schema.json`](schemas/recovery-plan.schema.json).
 
-When a continuously verified `last_good_flush` ends before EOF, a `candidate_wal_truncation` suggestion records the target offset, WAL hash and Flush evidence, and the possible loss interval `[target_offset, wal_file_size)`. That interval can contain complete Entries without a later Flush, so transaction/row loss is unknown. The action requires execution on a copy and full reverification. No boundary, an EOF boundary, resource-limited analysis, missing files, or ambiguous databases produce no such action. The tool never truncates, deletes, renames, or overwrites evidence and never claims lossless recovery.
+The WAL version header exposes `db_identifier_hex`. The plan compares it with the main header and compares the WAL checkpoint iteration with the selected database header. `observed_facts.wal_pairing` is `matched`, `mismatched`, `checkpoint_inconsistent`, or `unknown`, and is null when no pair was examined. Different iterations leave checkpoint history unresolved. The analyzer reuses initial inventory hashes and independently rehashes the evidence after analysis.
+
+A `candidate_wal_truncation` requires a complete main-file check, matching identifiers and iterations, unchanged evidence, and exactly one truncated or checksum-failing terminal frame immediately after a continuously verified `last_good_flush`. An intact unflushed suffix alone yields no action. If the optional Oracle runs, an open success or inconclusive result also suppresses advice. Any manual truncation risks losing the entire interval `[target_offset, wal_file_size)`. Use only a copy and reverify it. The tool never executes this action.
 
 ## Optional official DuckDB Oracle
 
@@ -128,7 +130,7 @@ Both new commands accept `--duckdb PATH` only for an explicitly supplied officia
 
 Every invocation records its full argv, exit status, stderr/stdout (bounded to 64 KiB per stream with truncation flags and explicit UTF-8 validity/raw hex), and a default 30-second timeout. JSON field order and schemas are stable, but byte-for-byte comparisons across Oracle runs must account for temporary workspace paths and external process output. Timeout processes are killed and reaped. The comparison is `agreement`, `disagreement`, or `not_comparable` with a rationale. Oracle success does not override checksum findings or prove unvisited content healthy; unexplained Rust/Oracle differences are reported as `disagreement` rather than hidden.
 
-The inspector returns exit code 0 when an inspection completes, including reports containing corruption or unsupported-feature findings. Usage, input I/O, serialization, and output-safety failures return exit code 2.
+All commands return 0 after a completed analysis by default. Add `--fail-on corruption` to return 1 after writing a report with a `corruption` finding. Usage, I/O, serialization and output errors return 2.
 
 ## Report model
 
@@ -217,7 +219,7 @@ python3 scripts/generate_fault_corpus.py --output target/fault-corpus-sparse --i
 
 `corpus/manifest.json` stores independent source/output hashes, byte patches, expected categories, and offsets. Generated files go to a separate output directory, never over evidence. The default omits only the huge sparse case; the other 15 cases are small patch-derived files.
 
-Tests never require network access or DuckDB. Python 3 is required for the public Corpus integration test. An additional real-Oracle test runs only when `DUCKDB_V2_0_0=/path/to/duckdb` is explicitly set; mocked Oracle tests cover failure, timeout, output limits, and copy isolation without DuckDB.
+Default tests run offline and require Python 3 for the fault corpus. On Unix, run `DUCKDB_V2_0_0=/path/to/duckdb cargo test --locked --test oracle_cli -- --ignored` to test copy opening and a real crash WAL after INSERT, UPDATE and DELETE. macOS CI verifies the pinned CLI archive hash before running both tests.
 
 ## Test and lint
 

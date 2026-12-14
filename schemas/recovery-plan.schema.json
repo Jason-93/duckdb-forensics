@@ -36,6 +36,7 @@
       "required": ["files", "evidence_unchanged", "database", "wal", "oracle"],
       "properties": {
         "files": { "type": "array", "items": { "$ref": "#/$defs/file" } },
+        "wal_pairing": { "enum": ["matched", "mismatched", "checkpoint_inconsistent", "unknown", null] },
         "inventory_complete": { "type": "boolean" },
         "evidence_unchanged": { "type": "boolean" },
         "database": { "anyOf": [{ "$ref": "verify-report.schema.json" }, { "type": "null" }] },

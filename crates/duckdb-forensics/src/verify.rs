@@ -16,7 +16,7 @@ use duckdb_report::verify::{
 };
 use duckdb_report::{Confidence, Evidence, Finding, Location, Severity, Unknown};
 
-use crate::inspect::{InspectError, InspectionLimits, inspect_path_with_limits};
+use crate::inspect::{InspectError, InspectionLimits, inspect_path_with_inventory};
 use crate::oracle::{OracleError, run_oracle};
 
 const DEFAULT_MAX_META_NODES: u64 = 1_000_000;
@@ -122,13 +122,18 @@ pub fn verify_path_with_limits(
     blocks: bool,
     limits: VerifyLimits,
 ) -> Result<VerifyReport, VerifyError> {
-    let inspection = inspect_path_with_limits(path, false, limits.inspection)?;
+    verify_path_with_inventory(path, blocks, limits, None)
+}
+
+pub(crate) fn verify_path_with_inventory(
+    path: &Path,
+    blocks: bool,
+    limits: VerifyLimits,
+    inventory: Option<&duckdb_report::recovery::EvidenceFileReport>,
+) -> Result<VerifyReport, VerifyError> {
+    let inspection = inspect_path_with_inventory(path, false, limits.inspection, inventory)?;
     let mut report = VerifyReport::from_header_report(inspection);
     report.blocks.full_scan_requested = blocks;
-    report.coverage.checked.extend([
-        "main_header and database_header checksum and raw fields".to_owned(),
-        "selected-header file length geometry".to_owned(),
-    ]);
     report.coverage.not_checked.extend([
         "catalog and table metadata deserialization".to_owned(),
         "row groups, compression, and business data semantics".to_owned(),
@@ -138,10 +143,7 @@ pub fn verify_path_with_limits(
     let complete_headers = report
         .observations
         .iter()
-        .filter(|observation| {
-            observation.name == "available_bytes"
-                && observation.value.as_u64() == Some(FILE_HEADER_SIZE)
-        })
+        .filter(|observation| observation.name == "checksum_status")
         .count() as u64;
     report.coverage.integrity_checked_bytes =
         complete_headers.saturating_mul(FILE_HEADER_SIZE - DEFAULT_BLOCK_HEADER_SIZE as u64);
@@ -157,6 +159,10 @@ pub fn verify_path_with_limits(
     }
 
     let Some(selected) = selected_header(&report) else {
+        report
+            .coverage
+            .unavailable
+            .push("selected-header file length geometry".to_owned());
         let encrypted = report.observations.iter().any(|observation| {
             observation.structure_path == "main_header"
                 && observation.name == "encrypted"
