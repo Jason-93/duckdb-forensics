@@ -53,6 +53,11 @@ enum Command {
             help = "Use a trusted DuckDB v2 CLI on a main-file copy and disclose schema, table and column names"
         )]
         map_blocks: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Read simple checkpoint schemas and tables offline, including object names"
+        )]
+        catalog: bool,
     },
     #[command(about = "Inspect DuckDB v2.0.0 main-file headers and basic block geometry")]
     Inspect {
@@ -205,9 +210,14 @@ fn run(cli: Cli) -> Result<ExitCode, AppError> {
             format,
             output,
             map_blocks,
+            catalog,
         } => {
-            let report = duckdb_forensics::diagnose::diagnose(&db_path, map_blocks.as_deref())
-                .map_err(AppError::Recover)?;
+            let report = duckdb_forensics::diagnose::diagnose_with_catalog(
+                &db_path,
+                map_blocks.as_deref(),
+                catalog,
+            )
+            .map_err(AppError::Recover)?;
             let rendered = match format {
                 DiagnosticFormat::Text => report.text(),
                 DiagnosticFormat::Json => {

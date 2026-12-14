@@ -357,3 +357,86 @@ fn real_crash_wal_matches_checkpoint_and_preserves_transaction_boundaries() {
     assert_eq!(before, sha256(&path));
     assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), 0);
 }
+
+#[test]
+#[ignore = "requires DUCKDB_V2_0_0"]
+fn real_storage_targets_and_multiblock_catalog() {
+    use duckdb_forensics::diagnose::diagnose_with_catalog;
+    use duckdb_report::diagnostic::CatalogObject;
+    use duckdb_report::verify::VerifyStatus;
+    let exe = fs::canonicalize(std::env::var_os("DUCKDB_V2_0_0").unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = |sql: &str| {
+        let output = Command::new(&exe)
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .args([
+                "-no-agent",
+                "-init",
+                "/dev/null",
+                "-batch",
+                "-bail",
+                ":memory:",
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    for (version, marker) in [
+        ("v1.2.0", 65),
+        ("v1.3.0", 66),
+        ("v1.4.0", 67),
+        ("v1.5.0", 68),
+        ("v2.0.0", 999),
+    ] {
+        let name = format!("{version}.duckdb");
+        run(&format!(
+            "ATTACH '{name}' AS data (STORAGE_VERSION '{version}'); USE data; CREATE TABLE t(i INTEGER); INSERT INTO t VALUES (1),(2); CHECKPOINT;"
+        ));
+        let path = dir.path().join(name);
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(bytes[12..20].try_into().unwrap()),
+            marker
+        );
+        let report = diagnose_with_catalog(&path, None, true).unwrap();
+        let catalog = report.catalog.unwrap();
+        if marker == 999 {
+            assert_eq!(report.database.status, VerifyStatus::Complete);
+            assert_eq!(catalog.status, "decoded");
+        } else {
+            assert_eq!(report.database.status, VerifyStatus::Unsupported);
+            assert!(catalog.objects.is_empty());
+            assert_eq!(catalog.status, "unavailable");
+        }
+    }
+    let mut sql = String::from(
+        "ATTACH 'many.duckdb' AS data; USE data; CREATE SCHEMA sales; CREATE TABLE sales.订单(id BIGINT, label VARCHAR); INSERT INTO sales.订单 VALUES (1,'x');",
+    );
+    for i in 0..80 {
+        sql.push_str(&format!("CREATE TABLE t{i}(a INT,b VARCHAR);"));
+    }
+    sql.push_str("CHECKPOINT;");
+    run(&sql);
+    let path = dir.path().join("many.duckdb");
+    let bytes = fs::read(&path).unwrap();
+    let report = diagnose_with_catalog(&path, None, true).unwrap();
+    assert!(report.database.meta_chains[0].verified_nodes > 1);
+    let catalog = report.catalog.unwrap();
+    assert_eq!(catalog.status, "decoded");
+    assert_eq!(catalog.objects.len(), 83);
+    assert!(catalog.objects.iter().any(|entry|matches!(entry,CatalogObject::Table{schema,name,declared_rows:1,..} if schema=="sales" && name=="订单")));
+    for obj in catalog.objects {
+        let offset = match obj {
+            CatalogObject::Table { offset, .. } | CatalogObject::Schema { offset, .. } => {
+                offset as usize
+            }
+        };
+        assert_eq!(&bytes[offset..offset + 2], &[99, 0]);
+    }
+}

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod catalog;
 pub mod diagnose;
 pub mod inspect;
 pub mod oracle;

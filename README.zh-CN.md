@@ -14,12 +14,14 @@
 duckdb-forensics wal evidence.duckdb.wal --timeline --show-names
 duckdb-forensics wal evidence.duckdb.wal --timeline --resync --format json
 duckdb-forensics diagnose evidence.duckdb --format html --output report.html
+duckdb-forensics diagnose evidence.duckdb --catalog --format json
 duckdb-forensics diagnose evidence.duckdb --map-blocks /path/to/duckdb
 duckdb-forensics recover-test ./evidence --duckdb /path/to/duckdb --workspace ./trials
 ```
 
 - `--timeline` 按精确 Flush 边界对保留的记录分组，区间左闭右开。操作统计覆盖主扫描中逐帧通过检查的记录，包括断点后的记录。断点后的 Flush 仍不可信。行列数来自数据块声明，可能含内部列，不能据此认定提交行数。显式添加 `--show-names` 才显示可信前缀中的 schema 与表名。
 - 实验性 `--resync` 在首次中断后搜索最多 8 MiB，校验工作量上限为 32 MiB，最多保留 256 个候选帧。结果不改变主扫描统计、可信 Flush 或恢复建议。
+- `diagnose --catalog` 直接用 Rust 读取存储版本 69 的简单 schema 和表定义，无需安装 DuckDB。显式启用后可看到名称、列类型编号、检查点声明行数和对象文件偏移。视图、约束或未知结构可能中止解析，请核对 `catalog.status`、`stop_offset` 和声明对象数。数据块损坏时仍可能读到目录。目录链未通过校验时不输出对象。声明行数不包含后续 WAL 变化。
 - [统一诊断](schemas/diagnostic.schema.json) 检查完整物理块及同名 WAL。HTML 可离线查看，输出只创建新文件，拒绝 .wal 和 .duckdb 后缀。可选 `--map-blocks` 通过官方引擎查询仅含主库的副本，会显示对象名称。映射仅覆盖检查点中的段，共享块异常表示相关列可能受影响。限制为主库 16 GiB、256 张表、256 个段及每个输出流 64 KiB。请检查 mapping 状态。
 - [恢复实验](schemas/recovery-experiment.schema.json) 要求证据目录顶层仅有一个主库，工作目录位于证据目录外。提供可信的 v2.0.0 CLI 后，分别测试主库带 WAL、仅主库、按合格候选位置截断临时 WAL 的独立副本。跳过存在标识或迭代冲突的组合。标识未知时允许测试完整组合，请核对 `wal_pairing`。扫描通过列哈希读取基表并统计行数，空值表示无法确认。行数更多不代表更正确。结束时重新核验原件并清理临时副本。JSON 进程日志可能包含敏感元数据。
 - 每种方案的副本预算默认 16 GiB，可用 `--max-copy-bytes` 调整。单次进程超时 30 秒。扫描最多 256 张基表，设置 DuckDB 内存 512 MB、临时文件 256 MB 和两个线程。这些设置不提供原生进程沙箱。
@@ -39,7 +41,7 @@ CI 配置会在 Linux、macOS 和 Windows 上构建并运行测试。某个平�
 
 ### 明确不支持的功能
 
-离线 Rust 解析器不解析 DuckDB v1.x 主文件、WAL v1/v3、加密内容、Catalog、free-list/meta-block 业务内容、Row Group 或列压缩，也不输出表数据、执行行级恢复、重放 WAL、触发 checkpoint、截断文件或生成替代数据库。DuckLake、Parquet 和 MotherDuck 同样不在支持范围内。
+离线 Rust 解析器不解析 DuckDB v1.x 主文件、WAL v1/v3、加密内容、完整 Catalog、free-list 业务内容、Row Group 或列压缩，也不输出表数据、执行行级恢复、重放 WAL、触发 checkpoint、截断文件或生成替代数据库。DuckLake、Parquet 和 MotherDuck 同样不在支持范围内。
 
 **检查通过只表示已覆盖的项目未发现问题，不代表数据库一定健康，也不代表 DuckDB 一定能打开它。** 格式依据和未覆盖范围见 [FORMAT_NOTES.md](FORMAT_NOTES.md)。
 

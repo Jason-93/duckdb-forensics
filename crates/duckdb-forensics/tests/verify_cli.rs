@@ -404,3 +404,42 @@ fn diagnose_writes_a_new_offline_report_only() {
     assert_eq!(fs::read_to_string(&html).unwrap(), bytes);
     assert_eq!(fs::read(db).unwrap(), NORMAL);
 }
+
+#[test]
+fn native_catalog_is_opt_in_and_requires_valid_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(&dir, "data.duckdb", NORMAL);
+    let inspect = |extra: &[&str]| {
+        let before = fs::read(&path).unwrap();
+        let out = Command::new(binary())
+            .arg("diagnose")
+            .arg(&path)
+            .args(["--format", "json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert!(inspect(&[]).get("catalog").is_none());
+    let catalog = &inspect(&["--catalog"])["catalog"];
+    assert_eq!(catalog["status"], "decoded");
+    let table = &catalog["objects"][1];
+    assert_eq!(table["name"], "fixture");
+    assert_eq!(table["offset"], 12336);
+    assert_eq!(table["columns"][1]["name"], "label");
+    assert_eq!(table["declared_rows"], 2);
+    let mut bytes = NORMAL.to_vec();
+    bytes[12338] = 3;
+    fs::write(&path, &bytes).unwrap();
+    let unavailable = &inspect(&["--catalog"])["catalog"];
+    assert_eq!(unavailable["status"], "unavailable");
+    assert_eq!(unavailable["objects"].as_array().unwrap().len(), 0);
+    repair_block_checksum(&mut bytes, 0);
+    fs::write(&path, &bytes).unwrap();
+    let partial = &inspect(&["--catalog"])["catalog"];
+    assert_eq!(partial["status"], "unsupported_shape");
+    assert_eq!(partial["objects"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["stop_offset"], 12339);
+}

@@ -213,7 +213,9 @@ fn diagnosis_and_experiment_contracts_are_serializable() {
     let db = dir.path().join("test.duckdb");
     fs::write(&db, NORMAL_DB).unwrap();
     fs::write(dir.path().join("test.duckdb.wal"), NORMAL_WAL).unwrap();
-    let mut diagnostic = duckdb_forensics::diagnose::diagnose(&db, None).unwrap();
+    let mut diagnostic =
+        duckdb_forensics::diagnose::diagnose_with_catalog(&db, None, true).unwrap();
+    assert_eq!(diagnostic.catalog.as_ref().unwrap().status, "decoded");
     assert_valid("diagnostic", &serde_json::to_value(&diagnostic).unwrap());
     assert!(!diagnostic.findings.is_empty());
     diagnostic.findings[0].message = "<script>alert(1)</script>".into();

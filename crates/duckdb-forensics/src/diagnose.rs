@@ -6,7 +6,46 @@ use duckdb_report::diagnostic::{Diagnostic, Segment};
 use std::path::Path;
 
 pub fn diagnose(path: &Path, engine: Option<&Path>) -> Result<Diagnostic, RecoverError> {
-    let database = verify_path(path, true)?;
+    diagnose_with_catalog(path, engine, false)
+}
+
+pub fn diagnose_with_catalog(
+    path: &Path,
+    engine: Option<&Path>,
+    include_catalog: bool,
+) -> Result<Diagnostic, RecoverError> {
+    let mut database = verify_path(path, true)?;
+    let catalog = if include_catalog {
+        let result = crate::catalog::read_catalog(path, &database).map_err(|source| {
+            RecoverError::Inventory {
+                path: path.to_owned(),
+                source,
+            }
+        })?;
+        database
+            .coverage
+            .not_checked
+            .retain(|item| item != "catalog and table metadata deserialization");
+        database
+            .coverage
+            .not_checked
+            .push("Full catalog semantics and table storage metadata".into());
+        if !result.objects.is_empty() {
+            database.coverage.checked.push(format!(
+                "{} checkpoint catalog object envelopes",
+                result.objects.len()
+            ));
+        }
+        if result.status != "decoded" {
+            database.coverage.unavailable.push(format!(
+                "Remaining checkpoint catalog objects ({})",
+                result.status
+            ));
+        }
+        Some(result)
+    } else {
+        None
+    };
     let companion = wal_path(path);
     let wal = match companion.symlink_metadata() {
         Ok(meta) if meta.is_file() => Some(inspect_wal_with_options(
@@ -88,6 +127,7 @@ pub fn diagnose(path: &Path, engine: Option<&Path>) -> Result<Diagnostic, Recove
         }
     }
     Ok(Diagnostic {
+        catalog,
         schema_version: "1".into(),
         tool_version: env!("CARGO_PKG_VERSION").into(),
         database,

@@ -42,7 +42,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
-      - name: Test the pinned DuckDB engine and a real crash WAL
+      - name: Test DuckDB storage targets, catalogs and crash WALs
         if: runner.os == 'macOS'
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/duckdb.tar.gz" https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-osx-arm64.tar.gz

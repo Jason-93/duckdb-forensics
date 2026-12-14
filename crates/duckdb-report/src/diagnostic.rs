@@ -18,7 +18,49 @@ pub struct Segment {
 }
 
 #[derive(Debug, Serialize)]
+pub struct CatalogColumn {
+    pub name: String,
+    pub type_id: u8,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CatalogObject {
+    Schema {
+        offset: u64,
+        name: String,
+    },
+    Table {
+        offset: u64,
+        schema: String,
+        name: String,
+        columns: Vec<CatalogColumn>,
+        declared_rows: u64,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct CatalogReport {
+    pub status: String,
+    pub declared_objects: Option<u64>,
+    pub stop_offset: Option<u64>,
+    pub objects: Vec<CatalogObject>,
+}
+impl CatalogReport {
+    pub fn empty(status: &str) -> Self {
+        Self {
+            status: status.into(),
+            declared_objects: None,
+            stop_offset: None,
+            objects: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct Diagnostic {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<CatalogReport>,
     pub schema_version: String,
     pub tool_version: String,
     pub database: VerifyReport,
@@ -99,6 +141,38 @@ impl Diagnostic {
         }
         for u in &self.unknowns {
             let _ = writeln!(out, "{}: {}", u.code, u.reason);
+        }
+        if let Some(catalog) = &self.catalog {
+            let _ = writeln!(
+                out,
+                "Native checkpoint catalog: {}   Objects: {}/{}   Stop offset: {}",
+                catalog.status,
+                catalog.objects.len(),
+                offset(catalog.declared_objects),
+                offset(catalog.stop_offset)
+            );
+            for object in &catalog.objects {
+                match object {
+                    CatalogObject::Schema { offset, name } => {
+                        let _ = writeln!(out, "  @{offset} schema {name:?}");
+                    }
+                    CatalogObject::Table {
+                        offset,
+                        schema,
+                        name,
+                        columns,
+                        declared_rows,
+                    } => {
+                        let _ = writeln!(
+                            out,
+                            "  @{offset} table {schema:?}.{name:?} declared_rows={declared_rows}"
+                        );
+                        for col in columns {
+                            let _ = writeln!(out, "    {:?} type_id={}", col.name, col.type_id);
+                        }
+                    }
+                }
+            }
         }
         let _ = writeln!(out, "Block mapping: {}", self.mapping);
         for s in &self.segments {

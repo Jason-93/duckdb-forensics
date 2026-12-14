@@ -118,6 +118,113 @@
           }
         }
       }
+    },
+    "catalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "declared_objects",
+        "stop_offset",
+        "objects"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "decoded",
+            "absent",
+            "unsupported_shape",
+            "invalid_encoding",
+            "short_input",
+            "limit",
+            "unavailable"
+          ]
+        },
+        "declared_objects": {
+          "$ref": "report-common.schema.json#/$defs/optionalOffset"
+        },
+        "stop_offset": {
+          "$ref": "report-common.schema.json#/$defs/optionalOffset"
+        },
+        "objects": {
+          "type": "array",
+          "maxItems": 4096,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "offset",
+                  "name"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "schema"
+                  },
+                  "offset": {
+                    "$ref": "report-common.schema.json#/$defs/offset"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "offset",
+                  "schema",
+                  "name",
+                  "columns",
+                  "declared_rows"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "table"
+                  },
+                  "offset": {
+                    "$ref": "report-common.schema.json#/$defs/offset"
+                  },
+                  "schema": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "columns": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "name",
+                        "type_id"
+                      ],
+                      "properties": {
+                        "name": {
+                          "type": "string"
+                        },
+                        "type_id": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 255
+                        }
+                      }
+                    }
+                  },
+                  "declared_rows": {
+                    "$ref": "report-common.schema.json#/$defs/offset"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
     }
   }
 }
